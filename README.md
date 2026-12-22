@@ -4,7 +4,7 @@
 
 # Uniscope-2D
 
-**独立的 2D 游戏引擎** —— 一套以 C++17 编写、面向 2D 游戏与视觉小说 / 叙事演出的一体化引擎。
+**2D 游戏引擎** —— 一套以 C++17 编写、面向 2D 游戏兼视觉小说 / 叙事演出的一体化引擎。
 
 Uniscope-2D 把图形渲染层（gfx）、平台抽象层（PAL）、2D 设备层、骨骼动画、2D 物理、光照阴影、`.cdlg` 对话脚本运行时、`.pv` 演出时间线运行时与多语言本地化整合为引擎静态库 `uniscope-2d`，ComplexUI 控件框架作为独立静态库 `complexui` 随附（只链接引擎）。所需第三方库以源码形式 vendored 在 `3rdParty/` 下，开箱即可独立构建。
 
@@ -13,8 +13,6 @@ Uniscope-2D 把图形渲染层（gfx）、平台抽象层（PAL）、2D 设备�
 - 桌面后端：**GLFW 3.4 + OpenGL 3.3 Core Profile**（Windows / Linux / macOS）
 - 移动后端：**Android NDK + EGL / OpenGL ES 3.0**（`native_app_glue` 生命周期、APK 资源、logcat）
 - 许可证：**MIT**（见 [LICENSE](LICENSE)）
-
-> 引擎与游戏已完成解耦：ComplexUI 只链接引擎、只通过契约接口（输入 / 设置 / 存档 / 本地化 / 渲染器 / 音乐）与宿主通信，不引用任何游戏类型。宿主在自己的类型上实现这些契约即可接入。
 
 ---
 
