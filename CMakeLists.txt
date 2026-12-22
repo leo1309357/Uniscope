@@ -9,7 +9,7 @@ cmake_minimum_required(VERSION 3.15)
 # Two targets come out of it, and the second links the first:
 #
 #   uniscope-2d  the engine proper - gfx, platform, pal, render, lighting,
-#                animation, anomaly, physics, the .cdlg and .pv runtimes and
+#                animation, physics, the .cdlg and .pv runtimes and
 #                the engine facade
 #   complexui    the widget framework, built against the engine alone: its
 #                screens speak engine types and host contracts (ICxSettings,
@@ -135,8 +135,6 @@ set(UNISCOPE2D_CORE_SOURCES
     src/render/RenderTarget.cpp
     src/render/RenderPass.cpp
     src/lighting/ShadowCaster.cpp
-    src/anomaly/AnomalyField.cpp
-    src/anomaly/AnomalyGrade.cpp
     src/animation/Skeleton.cpp
     src/animation/AnimationClip.cpp
     src/animation/AnimationPlayer.cpp
@@ -322,9 +320,6 @@ if(UNISCOPE2D_BUILD_TESTS)
     add_executable(Uniscope2D-Smoke tests/SmokeTest.cpp)
     target_link_libraries(Uniscope2D-Smoke PRIVATE uniscope-2d)
     uniscope2d_copy_shaders(Uniscope2D-Smoke)
-
-    add_executable(Uniscope2D-Anomaly tests/AnomalyTest.cpp)
-    target_link_libraries(Uniscope2D-Anomaly PRIVATE uniscope-2d)
 
     # The script driving and the UI stack are pure CPU, so they are checked
     # without a GL context.

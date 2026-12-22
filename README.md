@@ -66,7 +66,6 @@ Uniscope-2D 把图形渲染层（gfx）、平台抽象层（PAL）、2D 设备�
 
 - **2D 物理世界**：静态 / 运动学 / 动态刚体，圆 / 胶囊 / 盒 / 多边形 / 线段碰撞形状，距离 / 旋转关节，传感器与扫掠传感器，碰撞过滤组，CCD 高速连续碰撞，接触 / 触发 / 冲击 / 关节事件，射线 / 形状 / 重叠查询，原点平移，60Hz 固定步长 + 120Hz 子步长时钟，`move_and_slide` 角色控制器与 `PhysicalObject` 可复用预设。
 - **2D 骨骼动画**：`Skeleton2D` 正向运动学、关键帧剪辑（Step / Linear / Smooth 曲线）、`AnimationPlayer2D` 交叉淡入淡出、状态 × 视角剪辑池 `RigClipSet2D`、人形骨架构建器与比例表、图集 / 附件 / 覆盖层、弹簧次级链（马尾 / 披风 / 耳饰）、程序化倒地剪辑与事件时间线。
-- **异常场（超自然区域）**：确定性 fBm 噪声场，输出 gain / decay / clash / edge 四通道采样，时间漂移使区域“呼吸”；配套五套氛围色调（中性 / 熵增 / 熵减 / 湖畔海市蜃楼 / 怀表闪回）并可直接推入渲染器雾效。
 - **音频抽象层**：平台无关的 `IAudioDevice` 接口（一次性音效、流式音乐声道、播放 / 暂停 / 跳转 / 输出设备选择、环境循环、音量分组），后端由宿主工程实现。
 
 ### UI 框架（ComplexUI）
@@ -103,7 +102,6 @@ Uniscope/
 ├── CMakeLists.txt            # 构建脚本：uniscope-2d / physics / complexui / tools / tests
 ├── LICENSE                   # MIT 许可证
 ├── README.md                 # 本文档
-├── README_2.md               # 解耦状态说明（英文参考文档）
 ├── title.png                 # README 标题图
 ├── 3rdParty/                 # vendored 第三方源码（无预编译二进制）
 │   ├── GLAD/                 # glad.c + include/glad/glad.h
@@ -120,7 +118,6 @@ Uniscope/
 │   │   │   ├── LightSource2D.h / ShadowCaster.h / Material2D.h
 │   │   │   ├── Skeleton.h / AnimationClip.h / AnimationPlayer.h
 │   │   │   ├── Rig*.h / SecondaryChain2D.h / HumanoidCollapse2D.h / Timeline.h
-│   │   │   ├── AnomalyField.h / AnomalyGrade.h / VisualFeatureRegistry.h
 │   │   │   ├── RenderMetrics.h / Types.h / AssetPaths.h
 │   │   │   └── physics/      # PhysicsWorld.h / PhysicalObject.h
 │   │   ├── engine/           # 引擎门面：Engine / Scripting / UiStack / Localization
@@ -534,7 +531,6 @@ pv <id>
 | 光照阴影 | `uniscope/d2/LightSource2D.h`、`ShadowCaster.h`、`Material2D.h` | 环境 / 方向 / 点光源与光照 rig，凸多边形阴影投射，材质分类与参数 |
 | 动画 | `uniscope/d2/Skeleton.h`、`AnimationClip.h`、`AnimationPlayer.h`、`RigProportions2D.h`、`RigSkeletonBuilder2D.h`、`RigClipSet2D.h`、`SecondaryChain2D.h`、`HumanoidCollapse2D.h`、`Timeline.h` | 骨骼 FK、关键帧剪辑与混合、人形 rig 构建 / 比例 / 剪辑池、次级弹簧链、程序化倒地、事件时间线 |
 | 物理 | `uniscope/d2/physics/PhysicsWorld.h`、`PhysicalObject.h` | 刚体世界、碰撞形状、关节、传感器、CCD、查询、固定时钟、角色滑动、物理预设 |
-| 异常场 | `uniscope/d2/AnomalyField.h`、`AnomalyGrade.h` | 确定性超自然区域采样与氛围色调分级 |
 | 脚本对话 | `cdlg/cdlg.h`（`Database.h`、`Parser.h`、`Session.h`、`Types.h`、`Localization.h`） | `.cdlg` 解析、会话状态机、立绘、选项、标志 / 信号、本地化键 |
 | 演出时间线 | `pv/pv.h`（`Database.h`、`Parser.h`、`Session.h`、`Types.h`） | `.pv` 解析、时间线会话、抽象事件、对话 / 音乐等待交接 |
 | 引擎门面 | `uniscope/engine/Engine.h`、`Scripting.h`、`UiStack.h`、`Localization.h`、`UniscopeEngine.h` | 帧循环、脚本库 / 运行时、UI 屏幕栈与分层、三语本地化表 |

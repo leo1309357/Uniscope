@@ -8,8 +8,6 @@
 #ifndef UNISCOPE_D2_UNISCOPE2D_H
 #define UNISCOPE_D2_UNISCOPE2D_H
 
-#include "uniscope/d2/AnomalyField.h"
-#include "uniscope/d2/AnomalyGrade.h"
 #include "uniscope/d2/AnimationClip.h"
 #include "uniscope/d2/AnimationPlayer.h"
 #include "uniscope/d2/AssetPaths.h"
