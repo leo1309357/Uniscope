@@ -443,6 +443,64 @@ Texture2D Texture2D::loadTilingFromPixels(
         TextureWrap2D::Repeat);
 }
 
+Texture2D Texture2D::createStreaming(const unsigned char* rgbaPixels, int width, int height) {
+    Texture2D texture;
+    if (rgbaPixels == nullptr || width <= 0 || height <= 0) {
+        return texture;
+    }
+
+    glGenTextures(1, &texture.textureId_);
+    if (texture.textureId_ == 0) {
+        return texture;
+    }
+    glBindTexture(GL_TEXTURE_2D, texture.textureId_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    {
+        UnpackAlignmentScope alignment;
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            width,
+            height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            rgbaPixels);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    texture.hasMipmaps_ = false;
+    texture.width_ = width;
+    texture.height_ = height;
+    return texture;
+}
+
+bool Texture2D::updateStreamingPixels(const unsigned char* rgbaPixels, int width, int height) const {
+    if (!valid() || rgbaPixels == nullptr || width <= 0 || height <= 0
+        || width != width_ || height != height_) {
+        return false;
+    }
+    glBindTexture(GL_TEXTURE_2D, textureId_);
+    {
+        UnpackAlignmentScope alignment;
+        glTexSubImage2D(
+            GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            width,
+            height,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            rgbaPixels);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return true;
+}
+
 std::vector<unsigned char> Texture2D::loadRawRgba(const std::string& path) {
     return loadRawRgbaWithSize(path).pixels;
 }

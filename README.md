@@ -79,13 +79,14 @@ Uniscope-2D 把图形渲染层（gfx）、平台抽象层（PAL）、2D 设备�
 
 ## 第三方依赖
 
-引擎所需的第三方库以**源码 / 头文件形式 vendored 在 `3rdParty/`**，由 CMake 从源码构建，不携带预编译二进制：
+引擎所需的第三方库以**源码 / 头文件形式 vendored 在 `3rdParty/`**，由 CMake 从源码构建；FFmpeg 以 **LGPL 预编译动态库**形式随附，仅用于可选视频模块（动态链接，可替换，可通过 `UNISCOPE2D_ENABLE_VIDEO=OFF` 关闭）：
 
 | 依赖 | 形态 | 用途 |
 | --- | --- | --- |
 | **GLAD** | `GLAD/src/glad.c` + `GLAD/include/glad/glad.h` | OpenGL 函数加载器 |
 | **GLFW 3.4.0** | `glfw-3.4/` 源码树（docs / tests / examples 已裁剪） | 桌面窗口与输入 |
 | **stb** | `stb/include/stb/stb_image.h`、`stb_image.c`、`stb_truetype.h` | 图像解码、SDF 字体光栅化 |
+| **FFmpeg 8.1 (LGPL v3)** | `ffmpeg/`：公共头文件 + Windows x64/x86 DLL/导入库 + Android arm64-v8a/x86_64 `.so` | 视频播放 `uniscope::video::VideoPlayer`（RGBA 帧与 PCM 音频解码）；来源、许可与替换说明见 [3rdParty/ffmpeg/README.md](3rdParty/ffmpeg/README.md) |
 
 > **OpenAL Soft / mpg123 不是引擎依赖**：它们属于宿主的音频后端，因此没有 vendored 在此；引擎只提供 `uniscope::audio::IAudioDevice` 抽象接口。
 
@@ -101,10 +102,11 @@ Uniscope/
 ├── LICENSE                   # MIT 许可证
 ├── README.md                 # 本文档
 ├── title.png                 # README 标题图
-├── 3rdParty/                 # vendored 第三方源码（无预编译二进制）
+├── 3rdParty/                 # 第三方依赖
 │   ├── GLAD/                 # glad.c + include/glad/glad.h
 │   ├── glfw-3.4/             # GLFW 3.4 源码树（docs/tests/examples 已裁剪）
-│   └── stb/                  # stb_image.h/.c、stb_truetype.h
+│   ├── stb/                  # stb_image.h/.c、stb_truetype.h
+│   └── ffmpeg/               # FFmpeg 8.1 LGPL 动态库 + 头文件 + 许可证（见其 README.md）
 ├── include/                  # 公共头文件（安装时导出）
 │   ├── uniscope/
 │   │   ├── pal/              # 平台抽象：Platform / Window / Input / Clock / Log / Assets / Paths / Display
@@ -119,12 +121,14 @@ Uniscope/
 │   │   │   ├── RenderMetrics.h / Types.h / AssetPaths.h
 │   │   │   └── physics/      # PhysicsWorld.h / PhysicalObject.h
 │   │   ├── engine/           # 引擎门面：Engine / Scripting / UiStack / Localization
-│   │   └── audio/            # IAudioDevice 音频抽象接口
+│   │   ├── audio/            # IAudioDevice 音频抽象接口
+│   │   └── video/            # VideoPlayer 视频播放（FFmpeg 动态库后端 / 无依赖桩）
 │   ├── cdlg/                 # .cdlg 对话运行时：Parser / Database / Session / Types / Localization
 │   └── pv/                   # .pv 演出时间线运行时：Parser / Database / Session / Types
 ├── src/                      # 实现源码（内部头文件不安装）
 │   ├── gfx/                  # Renderer2D、Texture2D(Array)、SdfFont、FontRegistry、ShaderProgram、GlCompat…
 │   ├── pal/                  # glfw/ 桌面后端、android/ 后端、common/ 公共实现
+│   ├── video/                # VideoPlayer（FFmpeg 解复用/解码/swscale/swresample + 帧排队）
 │   ├── platform/             # GlSurface
 │   ├── render/               # RenderTarget / RenderPass 实现
 │   ├── lighting/             # ShadowCaster 实现
@@ -138,7 +142,7 @@ Uniscope/
 ├── shaders/                  # GLSL 330 着色器（构建后复制到可执行文件旁）
 │   ├── lib/                  # common.glsl / character_material.glsl
 │   └── *.vert / *.frag
-├── tests/                    # 4 个自检程序（见[自检程序](#自检程序)）
+├── tests/                    # 5 个自检程序（见[自检程序](#自检程序)）
 └── tools/                    # cdlg-cli / pv-cli
 ```
 
@@ -249,7 +253,8 @@ target_link_libraries(my_game PRIVATE uniscope-2d)
 | --- | --- | --- |
 | `CDLG_BUILD_TOOLS` | `ON` | 构建 `cdlg-cli` |
 | `PV_BUILD_TOOLS` | `ON` | 构建 `pv-cli` |
-| `UNISCOPE2D_BUILD_TESTS` | `ON` | 构建四个自检程序 |
+| `UNISCOPE2D_BUILD_TESTS` | `ON` | 构建自检程序（全部 4 个通用程序 + 找到 FFmpeg 时的 `Uniscope2D-Video`） |
+| `UNISCOPE2D_ENABLE_VIDEO` | `ON` | 启用 FFmpeg 视频模块；`OFF` 或缺少动态库时编译为无视频支持的桩 |
 | `UNISCOPE2D_ASSET_NAMESPACE` | 未设置 | 资源命名空间，用于展开字体清单中的 `@asset_namespace@` 占位符（编译期宏） |
 
 Android 构建时 CMake 自动选择 `src/pal/android/AndroidPlatform.cpp` 并链接 `EGL GLESv3 android log`，同时加入 NDK 的 `native_app_glue` 头目录；其他平台选择 `src/pal/glfw/GlfwPlatform.cpp` 并链接 `glfw`。
@@ -639,6 +644,7 @@ pv-cli <file.pv> [--dump] [--lint]
 | `Uniscope2D-Scripts` | PV↔CDLG 交接、选项与标志位跨运行时传递、缺失对话不卡死、目录加载、UI 栈 | 否（纯 CPU） |
 | `Uniscope2D-Anomaly` | 异常场确定性、通道范围与覆盖、连续性、种子差异、分级混合 | 否 |
 | `Uniscope2D-Smoke` | 隐藏窗口下设备初始化、矩形批绘制与呈现；运行时向上查找 `libs/uniscope-2d/shaders`，构建后自动复制 `shaders/` 到输出目录 | 是（离屏 GL 上下文） |
+| `Uniscope2D-Video` | FFmpeg 合成 5 帧 AVI 并用 `VideoPlayer` 验证打开/首帧/播放/暂停/seek/循环/结束与 PCM 音频输出（仅 FFmpeg 可用时构建） | 否（纯 CPU） |
 
 ```powershell
 cmake --build build --target Uniscope2D-Scripts
@@ -653,7 +659,8 @@ cmake --build build --target Uniscope2D-Scripts
 
 - 静态库：`uniscope-2d`、`uniscope-2d-physics`、`complexui` → `lib/`；
 - 公共头文件：`include/` → `include/`；
-- ComplexUI 头文件：`src/ui/complexui/*.h` → `include/complexui/`。
+- ComplexUI 头文件：`src/ui/complexui/*.h` → `include/complexui/`；
+- 启用视频模块时：Windows 的 FFmpeg DLL → `bin/`，Android 的 `.so`（含 `libc++_shared.so`）→ `lib/`，FFmpeg 许可证与说明 → `share/licenses/uniscope-2d/ffmpeg/`。
 
 在宿主 CMake 中通过子目录 `add_subdirectory` 或安装后 `find_package` 链接：
 
@@ -684,6 +691,7 @@ PAL 层的 `PlatformKind` / `GfxApi` 枚举已为 iOS、Web 预留；新增平�
 ## 许可证与说明
 
 - 本项目以 **MIT License** 发布，详见 [LICENSE](LICENSE)（Copyright © 2026 离耀）。
+- 可选视频模块动态链接 **FFmpeg 8.1（LGPL v3）**：随附的二进制清单、来源、校验和、许可证与源码获取/库替换说明见 [3rdParty/ffmpeg/README.md](3rdParty/ffmpeg/README.md)。宿主发布应用时必须把 `3rdParty/ffmpeg/` 中的许可证文本与说明一并分发，且不得静态链接 FFmpeg。
 - 引擎已与游戏工程解耦：ComplexUI 只依赖引擎与宿主契约接口；游戏侧在自有类型上实现契约（例如 `core::Settings`、`game::SaveRepository`、`game::GameInput : complexui::CxInput`），并可把引擎几何类型别名进游戏命名空间。`Eraphanis::complexui` 作为命名空间别名保留给既有调用点。
 - 引擎源自 Eraphanis 游戏工程的模块化拆分：原 `cdlg`、`pv` 独立库与 `complexui` 框架已合并进 `uniscope-2d` 单一引擎目标，旧的 `Eraphanis::CDLG` / `Eraphanis::PV` / `Eraphanis::ComplexUI` 别名保持兼容。
 - 问题与反馈可通过仓库 [GitHub Issues](https://github.com/leo1309357/Uniscope) 或 README 顶部的 Discord 链接联系作者。

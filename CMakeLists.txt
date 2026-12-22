@@ -113,6 +113,105 @@ if(NOT ANDROID AND NOT TARGET glfw)
 endif()
 
 ################################################################################
+# OPTIONAL FFMPEG BACKEND (VIDEO)
+################################################################################
+# VideoPlayer decodes through FFmpeg shared libraries (LGPL, dynamically linked
+# only; see 3rdParty/ffmpeg/README.md). When the prebuilt libraries are missing
+# or UNISCOPE2D_ENABLE_VIDEO is OFF, VideoPlayer.cpp compiles as a stub that
+# reports video support as unavailable, so the rest of the engine is unchanged.
+
+option(UNISCOPE2D_ENABLE_VIDEO "Build the FFmpeg-backed video module" ON)
+set(UNISCOPE2D_FFMPEG_ROOT "${UNISCOPE2D_3RDPARTY}/ffmpeg" CACHE PATH
+    "FFmpeg directory containing include/ and per-platform library folders")
+
+set(UNISCOPE2D_FFMPEG_FOUND FALSE)
+set(UNISCOPE2D_FFMPEG_INCLUDE_DIR "${UNISCOPE2D_FFMPEG_ROOT}/include")
+set(UNISCOPE2D_FFMPEG_RUNTIME_DLLS "")
+set(UNISCOPE2D_FFMPEG_RUNTIME_LIBS "")
+
+if(UNISCOPE2D_ENABLE_VIDEO)
+    set(_uniscope_ffmpeg_libs avformat avcodec swscale swresample avutil)
+    set(_uniscope_ffmpeg_ok TRUE)
+    if(NOT EXISTS "${UNISCOPE2D_FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h")
+        set(_uniscope_ffmpeg_ok FALSE)
+    endif()
+
+    if(_uniscope_ffmpeg_ok AND WIN32 AND NOT ANDROID)
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+            set(_uniscope_ffmpeg_platform "windows/x64")
+        else()
+            set(_uniscope_ffmpeg_platform "windows/x86")
+        endif()
+        set(_uniscope_ffmpeg_lib_dir "${UNISCOPE2D_FFMPEG_ROOT}/${_uniscope_ffmpeg_platform}/lib")
+        set(_uniscope_ffmpeg_bin_dir "${UNISCOPE2D_FFMPEG_ROOT}/${_uniscope_ffmpeg_platform}/bin")
+        set(_uniscope_ffmpeg_dll_avformat "avformat-62.dll")
+        set(_uniscope_ffmpeg_dll_avcodec "avcodec-62.dll")
+        set(_uniscope_ffmpeg_dll_swscale "swscale-9.dll")
+        set(_uniscope_ffmpeg_dll_swresample "swresample-6.dll")
+        set(_uniscope_ffmpeg_dll_avutil "avutil-60.dll")
+        foreach(_lib IN LISTS _uniscope_ffmpeg_libs)
+            if(MSVC)
+                set(_implib "${_uniscope_ffmpeg_lib_dir}/${_lib}.lib")
+            else()
+                set(_implib "${_uniscope_ffmpeg_lib_dir}/lib${_lib}.dll.a")
+            endif()
+            if(NOT EXISTS "${_implib}"
+               OR NOT EXISTS "${_uniscope_ffmpeg_bin_dir}/${_uniscope_ffmpeg_dll_${_lib}}")
+                set(_uniscope_ffmpeg_ok FALSE)
+            endif()
+        endforeach()
+        if(_uniscope_ffmpeg_ok)
+            foreach(_lib IN LISTS _uniscope_ffmpeg_libs)
+                list(APPEND UNISCOPE2D_FFMPEG_RUNTIME_DLLS
+                    "${_uniscope_ffmpeg_bin_dir}/${_uniscope_ffmpeg_dll_${_lib}}")
+            endforeach()
+        endif()
+    elseif(_uniscope_ffmpeg_ok AND ANDROID)
+        set(_uniscope_ffmpeg_platform "android/${ANDROID_ABI}")
+        set(_uniscope_ffmpeg_lib_dir "${UNISCOPE2D_FFMPEG_ROOT}/${_uniscope_ffmpeg_platform}")
+        foreach(_lib IN LISTS _uniscope_ffmpeg_libs)
+            if(NOT EXISTS "${_uniscope_ffmpeg_lib_dir}/lib${_lib}.so")
+                set(_uniscope_ffmpeg_ok FALSE)
+            endif()
+        endforeach()
+        if(_uniscope_ffmpeg_ok)
+            foreach(_lib IN LISTS _uniscope_ffmpeg_libs)
+                list(APPEND UNISCOPE2D_FFMPEG_RUNTIME_LIBS
+                    "${_uniscope_ffmpeg_lib_dir}/lib${_lib}.so")
+            endforeach()
+            if(EXISTS "${_uniscope_ffmpeg_lib_dir}/libc++_shared.so")
+                list(APPEND UNISCOPE2D_FFMPEG_RUNTIME_LIBS
+                    "${_uniscope_ffmpeg_lib_dir}/libc++_shared.so")
+            endif()
+        endif()
+    else()
+        set(_uniscope_ffmpeg_ok FALSE)
+    endif()
+
+    if(_uniscope_ffmpeg_ok)
+        set(UNISCOPE2D_FFMPEG_FOUND TRUE)
+        foreach(_lib IN LISTS _uniscope_ffmpeg_libs)
+            add_library(uniscope_ffmpeg_${_lib} SHARED IMPORTED)
+            if(ANDROID)
+                set_target_properties(uniscope_ffmpeg_${_lib} PROPERTIES
+                    IMPORTED_LOCATION "${_uniscope_ffmpeg_lib_dir}/lib${_lib}.so"
+                    INTERFACE_INCLUDE_DIRECTORIES "${UNISCOPE2D_FFMPEG_INCLUDE_DIR}")
+            else()
+                if(MSVC)
+                    set(_implib "${_uniscope_ffmpeg_lib_dir}/${_lib}.lib")
+                else()
+                    set(_implib "${_uniscope_ffmpeg_lib_dir}/lib${_lib}.dll.a")
+                endif()
+                set_target_properties(uniscope_ffmpeg_${_lib} PROPERTIES
+                    IMPORTED_LOCATION "${_uniscope_ffmpeg_bin_dir}/${_uniscope_ffmpeg_dll_${_lib}}"
+                    IMPORTED_IMPLIB "${_implib}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${UNISCOPE2D_FFMPEG_INCLUDE_DIR}")
+            endif()
+        endforeach()
+    endif()
+endif()
+
+################################################################################
 # SOURCES
 ################################################################################
 
@@ -189,6 +288,12 @@ set(UNISCOPE2D_ENGINE_SOURCES
     src/engine/UiStack.cpp
 )
 
+# Video playback. The file always compiles; UNISCOPE2D_HAS_VIDEO selects the
+# FFmpeg backend or the stub that reports video as unavailable.
+set(UNISCOPE2D_VIDEO_SOURCES
+    src/video/VideoPlayer.cpp
+)
+
 ################################################################################
 # ENGINE TARGET
 ################################################################################
@@ -198,6 +303,7 @@ add_library(uniscope-2d STATIC
     ${UNISCOPE2D_CORE_SOURCES}
     ${UNISCOPE2D_SCRIPT_SOURCES}
     ${UNISCOPE2D_ENGINE_SOURCES}
+    ${UNISCOPE2D_VIDEO_SOURCES}
 )
 
 add_library(Eraphanis::Uniscope2D ALIAS uniscope-2d)
@@ -232,6 +338,30 @@ target_link_libraries(uniscope-2d
     PUBLIC glad
     PRIVATE stb_image Threads::Threads
 )
+
+if(UNISCOPE2D_FFMPEG_FOUND)
+    target_link_libraries(uniscope-2d PRIVATE
+        uniscope_ffmpeg_avformat
+        uniscope_ffmpeg_avcodec
+        uniscope_ffmpeg_swscale
+        uniscope_ffmpeg_swresample
+        uniscope_ffmpeg_avutil
+    )
+    target_compile_definitions(uniscope-2d PUBLIC UNISCOPE2D_HAS_VIDEO=1)
+    if(ANDROID)
+        # Android packaging picks native libraries up next to the built engine
+        # library; copying them here keeps the FFmpeg .so files (and the shared
+        # libc++ runtime they need) in the APK's lib/<abi>/ folder.
+        add_custom_command(TARGET uniscope-2d POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${UNISCOPE2D_FFMPEG_RUNTIME_LIBS}
+                "$<TARGET_FILE_DIR:uniscope-2d>"
+            COMMENT "Copying FFmpeg shared libraries for Android"
+        )
+    endif()
+else()
+    message(STATUS "Uniscope-2D: video support disabled (FFmpeg shared libraries not found or UNISCOPE2D_ENABLE_VIDEO=OFF)")
+endif()
 
 if(UNISCOPE2D_3RDPARTY AND EXISTS "${UNISCOPE2D_3RDPARTY}/stb/include")
     target_include_directories(uniscope-2d
@@ -321,6 +451,19 @@ function(uniscope2d_copy_shaders target)
     endif()
 endfunction()
 
+# Copies the FFmpeg runtime DLLs next to a Windows executable that links the
+# video module (directly or through Context2D::drawVideo). No-op elsewhere.
+function(uniscope2d_copy_ffmpeg_runtime target)
+    if(UNISCOPE2D_FFMPEG_FOUND AND WIN32 AND NOT ANDROID)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${UNISCOPE2D_FFMPEG_RUNTIME_DLLS}
+                "$<TARGET_FILE_DIR:${target}>"
+            COMMENT "Copying FFmpeg runtime DLLs for ${target}"
+        )
+    endif()
+endfunction()
+
 if(UNISCOPE2D_BUILD_TESTS)
     add_executable(Uniscope2D-Physics tests/PhysicsTest.cpp)
     target_link_libraries(Uniscope2D-Physics PRIVATE uniscope-2d-physics)
@@ -333,6 +476,16 @@ if(UNISCOPE2D_BUILD_TESTS)
     # without a GL context.
     add_executable(Uniscope2D-Scripts tests/ScriptDrivingTest.cpp)
     target_link_libraries(Uniscope2D-Scripts PRIVATE uniscope-2d)
+
+    # Video decode self-check: synthesizes a small AVI through the same FFmpeg
+    # libraries and plays it back through VideoPlayer (no GL context needed).
+    if(UNISCOPE2D_FFMPEG_FOUND)
+        add_executable(Uniscope2D-Video tests/VideoTest.cpp)
+        target_link_libraries(Uniscope2D-Video PRIVATE uniscope-2d)
+        target_include_directories(Uniscope2D-Video PRIVATE
+            "${UNISCOPE2D_FFMPEG_INCLUDE_DIR}")
+        uniscope2d_copy_ffmpeg_runtime(Uniscope2D-Video)
+    endif()
 endif()
 
 ################################################################################
@@ -350,3 +503,19 @@ install(DIRECTORY src/ui/complexui/
     DESTINATION include/complexui
     FILES_MATCHING PATTERN "*.h"
 )
+
+if(UNISCOPE2D_FFMPEG_FOUND)
+    if(ANDROID)
+        install(FILES ${UNISCOPE2D_FFMPEG_RUNTIME_LIBS} DESTINATION lib)
+    elseif(WIN32)
+        install(FILES ${UNISCOPE2D_FFMPEG_RUNTIME_DLLS} DESTINATION bin)
+    endif()
+    if(EXISTS "${UNISCOPE2D_FFMPEG_ROOT}/LICENSE.txt")
+        install(FILES
+            "${UNISCOPE2D_FFMPEG_ROOT}/LICENSE.txt"
+            "${UNISCOPE2D_FFMPEG_ROOT}/LICENSE.ffmpeg-kit.txt"
+            "${UNISCOPE2D_FFMPEG_ROOT}/README.md"
+            DESTINATION share/licenses/uniscope-2d/ffmpeg
+        )
+    endif()
+endif()

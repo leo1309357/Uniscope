@@ -76,6 +76,16 @@ public:
         int width,
         int height);
 
+    // Streaming upload for per-frame producers such as video playback: RGBA8
+    // with GL_LINEAR filtering, clamp-to-edge and no mip chain. Rebuilding a
+    // mip chain on every decoded frame would cost more than the upload itself
+    // and a video texture is never sampled far below its native size.
+    // `createStreaming` allocates and uploads the first image in one call.
+    static Texture2D createStreaming(const unsigned char* rgbaPixels, int width, int height);
+    // Replaces the full image of a texture created by createStreaming(). Fails
+    // when the texture is invalid or the dimensions differ from the allocation.
+    bool updateStreamingPixels(const unsigned char* rgbaPixels, int width, int height) const;
+
     // Decodes an image to RGBA8 without creating a GPU texture. Used to
     // composite user-supplied art into a procedurally generated atlas.
     static std::vector<unsigned char> loadRawRgba(const std::string& path);

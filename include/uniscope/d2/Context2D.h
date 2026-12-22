@@ -8,6 +8,10 @@
 #ifndef UNISCOPE_D2_CONTEXT2D_H
 #define UNISCOPE_D2_CONTEXT2D_H
 
+namespace uniscope::video {
+class VideoPlayer;
+}
+
 namespace uniscope::d2 {
 
 class Renderer2D;
@@ -45,6 +49,20 @@ public:
         float g,
         float b,
         float a) const;
+
+    // Draws the video player's current frame as a textured rectangle (same
+    // coordinate convention as drawRect). Uploads the frame to a GPU texture
+    // lazily on first use and when the frame or GL context changed, so it needs
+    // a current GL context. Returns false when the player has no frame yet or
+    // video support is disabled. Call player.update(dt) before drawing.
+    bool drawVideo(
+        const video::VideoPlayer& player,
+        float x,
+        float y,
+        float halfWidth,
+        float halfHeight,
+        float aspect,
+        float alpha = 1.0f) const;
 
 private:
     Renderer2D& renderer_;
