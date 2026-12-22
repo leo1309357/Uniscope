@@ -45,6 +45,9 @@ void StdLogSink::write(LogLevel level, const char* category, const char* message
         appName_.c_str(),
         category != nullptr ? category : "pal",
         message != nullptr ? message : "");
+    // Flush every line so a warning or error emitted just before a crash is
+    // not stranded in a fully buffered stdout/stderr pipe.
+    std::fflush(stream);
 #endif
 }
 

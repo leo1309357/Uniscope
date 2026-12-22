@@ -246,6 +246,44 @@ void CxSettingsFieldRow::ensureDropdown(CxContext& ctx) {
 
         dropdown_ = std::make_unique<CxDropdown>(ctx.settings->fieldLabel(field_), labels);
 
+        // The callbacks live inside dropdown_, which the row owns, so they
+
+        // must not capture the frame's CxContext by reference - it belongs to
+
+        // the host and may be gone (or moved) by the frame the selection
+
+        // actually happens. They capture the row instead and go through
+
+        // dropdownSettings_, refreshed below on every ensureDropdown(), and
+
+        // queue the apply requests for the next update to flush.
+
+        dropdown_->setIndexProvider([this]() {
+
+            return dropdownSettings_ != nullptr
+
+                ? dropdownSettings_->fieldChoiceIndex(field_)
+
+                : 0;
+
+        });
+
+        dropdown_->setOnSelect([this](int index) {
+
+            if (dropdownSettings_ == nullptr) {
+
+                return;
+
+            }
+
+            const CxSettingsChange change = dropdownSettings_->setFieldChoice(field_, index);
+
+            pendingApplyDisplay_ = pendingApplyDisplay_ || change.applyDisplay;
+
+            pendingApplyAudio_ = pendingApplyAudio_ || change.applyAudio;
+
+        });
+
     } else {
 
         dropdown_->setOptions(labels);
@@ -254,39 +292,27 @@ void CxSettingsFieldRow::ensureDropdown(CxContext& ctx) {
 
     dropdown_->setFocused(selected_);
 
+    dropdownSettings_ = ctx.settings;
 
+}
 
-    ICxSettings* settings = ctx.settings;
+void CxSettingsFieldRow::flushPendingChangeRequests(CxContext& ctx) {
 
-    dropdown_->setIndexProvider([settings, field = field_]() {
+    if (pendingApplyDisplay_) {
 
-        return settings != nullptr ? settings->fieldChoiceIndex(field) : 0;
+        ctx.requestApplyDisplay = true;
 
-    });
+        pendingApplyDisplay_ = false;
 
-    dropdown_->setOnSelect([&ctx, field = field_](int index) {
+    }
 
-        if (ctx.settings == nullptr) {
+    if (pendingApplyAudio_) {
 
-            return;
+        ctx.requestApplyAudio = true;
 
-        }
+        pendingApplyAudio_ = false;
 
-        const CxSettingsChange change = ctx.settings->setFieldChoice(field, index);
-
-        if (change.applyDisplay) {
-
-            ctx.requestApplyDisplay = true;
-
-        }
-
-        if (change.applyAudio) {
-
-            ctx.requestApplyAudio = true;
-
-        }
-
-    });
+    }
 
 }
 
@@ -404,11 +430,15 @@ CxUpdateResult CxSettingsFieldRow::updatePointer(CxContext& ctx, const LayoutRec
     ensureDropdown(ctx);
     if (dropdown_ != nullptr) {
         layout({ctx.aspect}, bounds);
-        if (shouldProcessDropdownInput(ctx)) {
-            return dropdown_->updatePointer(ctx, bounds_);
-        }
-        return CxUpdateResult::None;
+        const CxUpdateResult dropdownResult = shouldProcessDropdownInput(ctx)
+            ? dropdown_->updatePointer(ctx, bounds_)
+            : CxUpdateResult::None;
+        // A selection made through the dropdown queued its apply requests on
+        // the row; hand them to this frame's context now.
+        flushPendingChangeRequests(ctx);
+        return dropdownResult;
     }
+    flushPendingChangeRequests(ctx);
 
     layout({ctx.aspect}, bounds);
     const CxUpdateResult sliderResult = updateSliderPointer(ctx, true);
@@ -431,11 +461,15 @@ CxUpdateResult CxSettingsFieldRow::update(CxContext& ctx) {
     ensureDropdown(ctx);
     if (dropdown_ != nullptr) {
         dropdown_->layout({ctx.aspect}, bounds_);
-        if (shouldProcessDropdownInput(ctx)) {
-            return dropdown_->update(ctx);
-        }
-        return CxUpdateResult::None;
+        const CxUpdateResult dropdownResult = shouldProcessDropdownInput(ctx)
+            ? dropdown_->update(ctx)
+            : CxUpdateResult::None;
+        // A selection made through the dropdown queued its apply requests on
+        // the row; hand them to this frame's context now.
+        flushPendingChangeRequests(ctx);
+        return dropdownResult;
     }
+    flushPendingChangeRequests(ctx);
 
     if (!selected_) {
         return CxUpdateResult::None;

@@ -634,7 +634,7 @@ public:
     void noteRenderTargetChanged() { renderTargetKnown_ = false; }
     // Diagnostic hook (used by regression tests): queued but unflushed
     // sprite vertex count. A CastShadow sprite with the noTextureShadow hint
-    // queues 6 vertices (sprite only); without the hint it queues 12
+    // queues 4 vertices (sprite only); without the hint it queues 8
     // (sprite plus its automatic texture-shadow copy).
     std::size_t spriteBatchQueued() const { return spriteBatch_.size(); }
 

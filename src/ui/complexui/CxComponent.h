@@ -23,7 +23,10 @@ namespace uniscope::complexui {
 
 class CxComponent {
 public:
-    virtual ~CxComponent() = default;
+    // Out of line: the destructor notifies every live CxFocusManager that a
+    // component focused on this one must drop it, so no manager is left
+    // holding a freed pointer.
+    virtual ~CxComponent();
 
     virtual CxMeasureResult measure(const MeasureContext& ctx) const;
     virtual void layout(const LayoutContext& ctx, const LayoutRect& bounds);

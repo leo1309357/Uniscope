@@ -11,8 +11,31 @@
 
 namespace uniscope::engine {
 
+namespace {
+
+// Screens may unmount themselves - or mount new ones - from inside these
+// virtual callbacks; closing a menu is one update() away. So every pass
+// walks a snapshot and re-checks membership before each call: push/erase can
+// no longer invalidate the iteration itself, and a screen unmounted by an
+// earlier callback is not stepped again. A screen mounted mid-pass first
+// runs on the next frame. The host contract is unchanged: a screen must be
+// unmounted before it is DESTROYED - a delete without remove() during a pass
+// is still unreachable state.
+bool stillMounted(const std::vector<UiScreen*>& screens, UiScreen* screen) {
+    return std::find(screens.begin(), screens.end(), screen) != screens.end();
+}
+
+} // namespace
+
 void UiStack::push(UiScreen* screen) {
     if (screen == nullptr) {
+        return;
+    }
+    // Mounting the same screen twice would step and draw it twice a frame
+    // (double-consumed input, double-speed animation), and one remove() would
+    // leave the second copy mounted - a silent violation of the "remove
+    // before destroy" contract the host cannot see.
+    if (stillMounted(screens_, screen)) {
         return;
     }
     screens_.push_back(screen);
@@ -50,24 +73,27 @@ UiScreen* UiStack::top() const {
 }
 
 void UiStack::layoutAll(const UiFrame& frame) {
-    for (UiScreen* screen : screens_) {
-        if (screen->visible()) {
+    const std::vector<UiScreen*> snapshot = screens_;
+    for (UiScreen* screen : snapshot) {
+        if (stillMounted(screens_, screen) && screen->visible()) {
             screen->layout(frame);
         }
     }
 }
 
 void UiStack::updateAll(const UiFrame& frame) {
-    for (UiScreen* screen : screens_) {
-        if (screen->visible()) {
+    const std::vector<UiScreen*> snapshot = screens_;
+    for (UiScreen* screen : snapshot) {
+        if (stillMounted(screens_, screen) && screen->visible()) {
             screen->update(frame);
         }
     }
 }
 
 void UiStack::drawAll(const UiFrame& frame) {
-    for (UiScreen* screen : screens_) {
-        if (screen->visible()) {
+    const std::vector<UiScreen*> snapshot = screens_;
+    for (UiScreen* screen : snapshot) {
+        if (stillMounted(screens_, screen) && screen->visible()) {
             screen->draw(frame);
         }
     }

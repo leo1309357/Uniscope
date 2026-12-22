@@ -43,6 +43,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -125,6 +127,27 @@ std::string normalizeAssetPath(const std::string& logicalPath) {
     return normalized;
 }
 
+// AAsset_read takes a size_t count but returns int and may return a short
+// count. Read in int-sized chunks so a large asset cannot silently truncate
+// the int comparison, and keep going until every requested byte arrived.
+bool readAssetFully(AAsset* asset, void* dst, size_t bytes) {
+    if (asset == nullptr || (dst == nullptr && bytes != 0)) {
+        return false;
+    }
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t total = 0;
+    while (total < bytes) {
+        const size_t chunk = std::min(
+            bytes - total, static_cast<size_t>(std::numeric_limits<int>::max()));
+        const int got = AAsset_read(asset, out + total, chunk);
+        if (got <= 0) {
+            return false;
+        }
+        total += static_cast<size_t>(got);
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // APK asset source
 // ---------------------------------------------------------------------------
@@ -140,10 +163,10 @@ public:
     }
 
     bool read(void* dst, size_t bytes) override {
-        if (asset_ == nullptr || dst == nullptr) {
+        if (asset_ == nullptr || (dst == nullptr && bytes != 0)) {
             return false;
         }
-        return AAsset_read(asset_, dst, bytes) == static_cast<int>(bytes);
+        return readAssetFully(asset_, dst, bytes);
     }
 
     bool seek(size_t offset) override {
@@ -154,7 +177,11 @@ public:
     }
 
     size_t size() const override {
-        return asset_ != nullptr ? static_cast<size_t>(AAsset_getLength(asset_)) : 0;
+        if (asset_ == nullptr) {
+            return 0;
+        }
+        const off_t length = AAsset_getLength(asset_);
+        return length > 0 ? static_cast<size_t>(length) : 0;
     }
 
 private:
@@ -166,7 +193,15 @@ public:
     explicit AndroidAssetSource(AAssetManager* manager) : manager_(manager) {}
 
     bool exists(const std::string& logicalPath) const override {
-        return open(logicalPath, AASSET_MODE_STREAMING) != nullptr;
+        // The probe handle must be closed: open() hands back an owned AAsset,
+        // and leaking one per exists() exhausts the process fd limit (1024 by
+        // default on Android) under the usual exists-then-read loading pattern.
+        AAsset* asset = open(logicalPath, AASSET_MODE_STREAMING);
+        if (asset == nullptr) {
+            return false;
+        }
+        AAsset_close(asset);
+        return true;
     }
 
     bool readText(const std::string& logicalPath, std::string* out) const override {
@@ -191,10 +226,14 @@ public:
         if (asset == nullptr) {
             return false;
         }
-        const std::size_t length = static_cast<std::size_t>(AAsset_getLength(asset));
+        const off_t rawLength = AAsset_getLength(asset);
+        if (rawLength < 0) {
+            AAsset_close(asset);
+            return false;
+        }
+        const std::size_t length = static_cast<std::size_t>(rawLength);
         out->assign(length, 0);
-        const bool ok = length == 0
-            || AAsset_read(asset, out->data(), length) == static_cast<int>(length);
+        const bool ok = readAssetFully(asset, out->data(), length);
         AAsset_close(asset);
         return ok;
     }
@@ -285,13 +324,31 @@ public:
         // run with no current context and fail silently - leaving a renderer
         // with no shaders that only presented a black surface.
         if (existingWindow) {
-            ensureEgl();
+            if (!ensureEgl()) {
+                eglInitFailed_ = true;
+                initializationError_ = "Failed to initialize EGL for the Android window";
+            }
         }
     }
 
-    ~AndroidWindowBackend() override { destroyEgl(); }
+    ~AndroidWindowBackend() override {
+        destroyEgl();
+        // The platform keeps a raw pointer for the APP_CMD_* / input routes.
+        // Tell it this window is gone before the memory is freed, otherwise a
+        // caller that destroys the window first leaves the platform
+        // dereferencing a dead object on the next lifecycle event.
+        if (onDestroy_) {
+            onDestroy_();
+        }
+    }
 
-    bool valid() const override { return app_ != nullptr; }
+    // Installed by AndroidPlatform::createWindow; cleared by the platform's
+    // destructor so a window outliving its platform never calls back into it.
+    void setOnDestroy(std::function<void()> callback) { onDestroy_ = std::move(callback); }
+    void clearOnDestroy() { onDestroy_ = {}; }
+
+    bool valid() const override { return app_ != nullptr && !eglInitFailed_; }
+    const std::string& initializationError() const { return initializationError_; }
 
     WindowCapabilities capabilities() const override {
         WindowCapabilities caps;
@@ -773,10 +830,21 @@ private:
         }
         if (display_ == EGL_NO_DISPLAY) {
             display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-            if (display_ == EGL_NO_DISPLAY || eglInitialize(display_, nullptr, nullptr) != EGL_TRUE) {
-                display_ = EGL_NO_DISPLAY;
+            if (display_ == EGL_NO_DISPLAY) {
+                __android_log_print(ANDROID_LOG_WARN, kLogTag, "eglGetDisplay failed");
                 return false;
             }
+            eglInitialized_ = false;
+        }
+        if (!eglInitialized_) {
+            if (eglInitialize(display_, nullptr, nullptr) != EGL_TRUE) {
+                __android_log_print(
+                    ANDROID_LOG_WARN, kLogTag, "eglInitialize failed: EGL 0x%04x", eglGetError());
+                display_ = EGL_NO_DISPLAY;
+                eglInitialized_ = false;
+                return false;
+            }
+            eglInitialized_ = true;
         }
         if (config_ == nullptr) {
             const EGLint attribs[] = {
@@ -863,9 +931,16 @@ private:
         switch (error) {
         case EGL_CONTEXT_LOST:
         case EGL_BAD_CONTEXT:
+            destroyEglContext();
+            break;
         case EGL_BAD_DISPLAY:
         case EGL_NOT_INITIALIZED:
-            destroyEgl();
+            // The display itself is gone or was never initialized. Drop our
+            // handle so the next ensureEgl() re-acquires it, but never call
+            // eglTerminate(): the display is process-shared.
+            destroyEglContext();
+            display_ = EGL_NO_DISPLAY;
+            eglInitialized_ = false;
             break;
         case EGL_BAD_SURFACE:
         case EGL_BAD_CURRENT_SURFACE:
@@ -888,7 +963,7 @@ private:
         hasWindow_ = false;
     }
 
-    void destroyEgl() {
+    void destroyEglContext() {
         if (context_ != EGL_NO_CONTEXT) {
             ++d2::glContextGeneration;
         }
@@ -898,10 +973,14 @@ private:
         }
         context_ = EGL_NO_CONTEXT;
         config_ = nullptr;
-        if (display_ != EGL_NO_DISPLAY) {
-            eglTerminate(display_);
-        }
-        display_ = EGL_NO_DISPLAY;
+    }
+
+    void destroyEgl() {
+        // Surface and context are per-window, but the EGLDisplay returned by
+        // eglGetDisplay(EGL_DEFAULT_DISPLAY) is process-shared. Calling
+        // eglTerminate() here would invalidate every other window's EGL state
+        // (and the platform's); keep the initialized display for reuse.
+        destroyEglContext();
     }
 
     void refreshWindowState() {
@@ -1004,6 +1083,9 @@ private:
     EGLSurface surface_ = EGL_NO_SURFACE;
     EGLContext context_ = EGL_NO_CONTEXT;
     EGLConfig config_ = nullptr;
+    bool eglInitialized_ = false;
+    bool eglInitFailed_ = false;
+    std::string initializationError_;
     int msaaSamples_ = 0;
     int width_ = 0;
     int height_ = 0;
@@ -1013,6 +1095,9 @@ private:
     bool paused_ = false;
     bool hasWindow_ = false;
     bool captureKeys_ = false;
+    // Platform hook: invoked from the destructor so the platform can drop its
+    // raw pointer to this window before the memory goes away.
+    std::function<void()> onDestroy_;
     int capturedKey_ = key::Unknown;
     std::string typedText_;
     std::vector<int> keyPresses_;
@@ -1189,6 +1274,12 @@ public:
     }
 
     ~AndroidPlatform() override {
+        // A window may outlive the platform; sever its callback first so its
+        // destructor does not call into freed platform memory.
+        if (window_ != nullptr) {
+            window_->clearOnDestroy();
+            window_ = nullptr;
+        }
         if (app_ != nullptr) {
             app_->onAppCmd = nullptr;
             app_->onInputEvent = nullptr;
@@ -1223,19 +1314,36 @@ public:
 
         // Wait for the first window before the game creates GL resources;
         // creating the renderer with no surface is the most common Android
-        // startup crash.
-        while (app_->window == nullptr && app_->destroyRequested == 0) {
+        // startup crash. Poll with a bounded timeout instead of blocking
+        // forever, and stop if the activity pauses or is destroyed while we
+        // wait so the main thread cannot sit in an ANR-prone loop.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (app_->window == nullptr && app_->destroyRequested == 0
+            && !lifecycleDestroyed_ && !lifecyclePaused_) {
             int events = 0;
             android_poll_source* source = nullptr;
-            if (ALooper_pollOnce(-1, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
+            const int timeoutMs = 50;
+            if (ALooper_pollOnce(timeoutMs, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
                 if (source != nullptr) {
                     source->process(app_, source);
                 }
             }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                if (error != nullptr) {
+                    *error = "Timed out waiting for the Android window";
+                }
+                return false;
+            }
         }
-        if (app_->destroyRequested != 0) {
+        if (app_->destroyRequested != 0 || lifecycleDestroyed_) {
             if (error != nullptr) {
                 *error = "Activity was destroyed before a window became available";
+            }
+            return false;
+        }
+        if (app_->window == nullptr) {
+            if (error != nullptr) {
+                *error = "Activity was paused before a window became available";
             }
             return false;
         }
@@ -1257,11 +1365,30 @@ public:
         auto window = std::make_unique<AndroidWindowBackend>(app_, desc);
         if (!window->valid()) {
             if (error != nullptr) {
-                *error = "Failed to create the Android window";
+                const std::string& reason = window->initializationError();
+                *error = reason.empty() ? std::string("Failed to create the Android window") : reason;
             }
             return nullptr;
         }
+        // Replay lifecycle commands that arrived before this window existed.
+        if (pendingWindowCreated_) {
+            pendingWindowCreated_ = false;
+            window->onWindowCreated();
+        }
+        if (lifecyclePaused_) {
+            window->onPaused();
+        }
+        if (!lifecycleFocused_) {
+            window->onLostFocus();
+        }
         window_ = window.get();
+        // Only this window may clear the slot: creating a second window must
+        // not let the first one's destruction null the active one.
+        window->setOnDestroy([this, current = window.get()]() {
+            if (window_ == current) {
+                window_ = nullptr;
+            }
+        });
         return window;
     }
 
@@ -1291,30 +1418,55 @@ public:
 private:
     static void handleAppCmd(android_app* app, int32_t cmd) {
         auto* self = app != nullptr ? static_cast<AndroidPlatform*>(app->userData) : nullptr;
-        if (self == nullptr || self->window_ == nullptr) {
+        if (self == nullptr) {
             return;
         }
+        // Track lifecycle state even when no window exists yet: the activity
+        // can pause or be destroyed while initialize() is waiting for the
+        // first window, and dropping those commands would leave the window
+        // created later with stale pause/focus state.
         switch (cmd) {
         case APP_CMD_INIT_WINDOW:
-            self->window_->onWindowCreated();
+            if (self->window_ != nullptr) {
+                self->window_->onWindowCreated();
+            } else {
+                self->pendingWindowCreated_ = true;
+            }
             break;
         case APP_CMD_TERM_WINDOW:
-            self->window_->onWindowDestroyed();
+            if (self->window_ != nullptr) {
+                self->window_->onWindowDestroyed();
+            } else {
+                self->pendingWindowCreated_ = false;
+            }
             break;
         case APP_CMD_GAINED_FOCUS:
-            self->window_->onGainedFocus();
+            self->lifecycleFocused_ = true;
+            if (self->window_ != nullptr) {
+                self->window_->onGainedFocus();
+            }
             break;
         case APP_CMD_LOST_FOCUS:
-            self->window_->onLostFocus();
+            self->lifecycleFocused_ = false;
+            if (self->window_ != nullptr) {
+                self->window_->onLostFocus();
+            }
             break;
         case APP_CMD_PAUSE:
-            self->window_->onPaused();
+            self->lifecyclePaused_ = true;
+            if (self->window_ != nullptr) {
+                self->window_->onPaused();
+            }
             break;
         case APP_CMD_RESUME:
-            self->window_->onResumed();
+            self->lifecyclePaused_ = false;
+            if (self->window_ != nullptr) {
+                self->window_->onResumed();
+            }
             break;
         case APP_CMD_DESTROY:
-            // shouldClose() already consults app->destroyRequested.
+            // shouldClose() also consults app->destroyRequested.
+            self->lifecycleDestroyed_ = true;
             break;
         default:
             break;
@@ -1401,6 +1553,10 @@ private:
     AAssetManager* assetManager_ = nullptr;
     std::string internalDataPath_;
     AndroidWindowBackend* window_ = nullptr;
+    bool pendingWindowCreated_ = false;
+    bool lifecyclePaused_ = false;
+    bool lifecycleFocused_ = true;
+    bool lifecycleDestroyed_ = false;
 };
 
 } // namespace

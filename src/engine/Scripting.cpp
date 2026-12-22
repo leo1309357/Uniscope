@@ -41,7 +41,16 @@ std::vector<std::string> sortedIds(const ScriptMap& scripts) {
 
 } // namespace
 
+void ScriptLibrary::setInvalidateCallback(std::function<void()> callback) const {
+    invalidate_ = std::move(callback);
+}
+
 void ScriptLibrary::clear() {
+    // Tell the borrower (a ScriptRuntime with a live cdlg::Session) to let go
+    // of its pointers into the packages BEFORE the nodes they point at die.
+    if (invalidate_) {
+        invalidate_();
+    }
     dialogues_.clear();
     timelines_.clear();
 }
@@ -56,15 +65,28 @@ ScriptLibrary::LoadReport ScriptLibrary::loadDirectory(const std::string& direct
         return report;
     }
 
+    // A reload replaces script contents under any live session; end those
+    // sessions first rather than let them run against swapped-out nodes.
+    if (invalidate_) {
+        invalidate_();
+    }
+
     // The names are collected before anything is parsed, so an open directory
     // iterator is never held across a parse, and so the files can be read in a
     // fixed order.
     std::vector<std::filesystem::path> files;
-    for (const std::filesystem::directory_entry& entry :
-         std::filesystem::directory_iterator(root, error)) {
-        std::error_code entryError;
-        if (entry.is_regular_file(entryError)) {
-            files.push_back(entry.path());
+    std::filesystem::directory_iterator iterator(root, error);
+    if (!error) {
+        const std::filesystem::directory_iterator end;
+        while (iterator != end) {
+            std::error_code entryError;
+            if (iterator->is_regular_file(entryError)) {
+                files.push_back(iterator->path());
+            }
+            iterator.increment(error);
+            if (error) {
+                break;
+            }
         }
     }
     if (error) {
@@ -140,8 +162,14 @@ std::vector<std::string> ScriptLibrary::timelineIds() const {
     return sortedIds(timelines_.scripts());
 }
 
-ScriptRuntime::ScriptRuntime(const ScriptLibrary* library)
-    : library_(library) {
+ScriptRuntime::ScriptRuntime(const ScriptLibrary* library) {
+    setLibrary(library);
+}
+
+ScriptRuntime::~ScriptRuntime() {
+    if (library_ != nullptr) {
+        library_->setInvalidateCallback({});
+    }
 }
 
 void ScriptRuntime::setLibrary(const ScriptLibrary* library) {
@@ -152,7 +180,20 @@ void ScriptRuntime::setLibrary(const ScriptLibrary* library) {
     // outlive the change.
     stopTimeline();
     endDialogue();
+    if (library_ != nullptr) {
+        library_->setInvalidateCallback({});
+    }
     library_ = library;
+    if (library_ != nullptr) {
+        // Register for the library's own mutations: a host clear() or a
+        // second loadDirectory() must end the sessions first, or a paused
+        // cdlg::Session keeps dereferencing freed database nodes. One
+        // runtime per library; a second registration replaces the first.
+        library_->setInvalidateCallback([this]() {
+            stopTimeline();
+            endDialogue();
+        });
+    }
 }
 
 bool ScriptRuntime::startTimeline(const std::string& scriptId) {
@@ -201,6 +242,10 @@ void ScriptRuntime::clearFlag(const std::string& key) {
 
 std::string ScriptRuntime::flagValue(const std::string& key) const {
     return timeline_.flagValue(key);
+}
+
+void ScriptRuntime::releaseMusicWait() {
+    timeline_.releaseMusicWait();
 }
 
 void ScriptRuntime::setTexts(const Localization* texts) {

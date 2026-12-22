@@ -32,6 +32,14 @@ find_package(Threads REQUIRED)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Sources carry UTF-8 string literals (language native names, CJK sample
+# text). Without /utf-8, MSVC decodes them in the system codepage: on a
+# non-UTF-8 locale (cp936 and friends) a multibyte tail byte swallows the
+# closing quote and the build dies with C2001/C2143 in Localization.cpp.
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 ################################################################################
 # THIRD-PARTY DEPENDENCIES
 ################################################################################

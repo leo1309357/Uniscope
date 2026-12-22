@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -145,9 +146,10 @@ private:
 
     std::unordered_map<std::string, Values> entries_;
     // Keys the table does not have, kept alive so text() can hand back a
-    // reference. Bounded by the number of distinct missing keys, which is a
-    // code bug rather than content, so it cannot grow with runtime data.
+    // reference. Bounded so a runtime-provided key cannot grow it without
+    // limit; past the cap an empty fallback is returned instead.
     mutable std::unordered_map<std::string, std::string> missing_;
+    mutable std::mutex missingMutex_;
     Language language_ = kSourceLanguage;
     std::uint32_t epoch_ = 0;
 };

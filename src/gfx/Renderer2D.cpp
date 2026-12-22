@@ -2208,9 +2208,10 @@ void Renderer2D::flushSpriteBatch(BatchBreak reason) {
         batchTextureId_ = 0;
         batchActive_ = false;
         batchRefreshesShadowMap_ = false;
-        shadowCasters_ = nullptr;
-        contactShadowCasters_ = nullptr;
-        contactShadowAlpha_ = 0.0f;
+        // Caster pointers belong to the frame, not to one batch: an early
+        // return here (an intermediate flush, a blur capture, a dynamic scene
+        // switch) must leave them in place for the next flush. beginFrame()
+        // clears them at the start of each frame.
         return;
     }
     const bool hasSunCasters = shadowCasters_ != nullptr

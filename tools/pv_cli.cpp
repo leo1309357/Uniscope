@@ -102,8 +102,17 @@ void dumpScript(const pv::PvScript& script) {
             case pv::PvInstructionKind::Sound:
                 std::cout << "    sound " << instruction.id << '\n';
                 break;
+            case pv::PvInstructionKind::WaitMusic:
+                std::cout << "    wait_music\n";
+                break;
+            case pv::PvInstructionKind::WhiteOut:
+                std::cout << "    whiteout " << instruction.seconds << '\n';
+                break;
             case pv::PvInstructionKind::End:
                 std::cout << "    end\n";
+                break;
+            default:
+                std::cout << "    <unknown " << static_cast<int>(instruction.kind) << ">\n";
                 break;
             }
         }

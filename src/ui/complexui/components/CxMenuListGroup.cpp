@@ -146,7 +146,10 @@ void CxMenuListGroup::setSelectedRowIndex(int index) {
     }
 
     selectedRow_ = std::clamp(index, 0, static_cast<int>(rows_.size()) - 1);
-    if (!rows_[static_cast<std::size_t>(selectedRow_)]->isNavigable()) {
+    // rows_ may hold null slots everywhere else in this file; this path must
+    // not be the one that dereferences one. nextSelectable skips nulls.
+    const auto& selected = rows_[static_cast<std::size_t>(selectedRow_)];
+    if (selected == nullptr || !selected->isNavigable()) {
         selectedRow_ = nextSelectable(selectedRow_, 1);
     }
     syncScrollToSelection();

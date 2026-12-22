@@ -70,25 +70,30 @@ void CxButtonGroup::layout(const LayoutContext& ctx, const LayoutRect& bounds) {
 
     std::vector<CxMeasureResult> childMeasures;
     childMeasures.reserve(buttons_.size());
-    for (const std::unique_ptr<CxButton>& button : buttons_) {
+    // Match the compact slot list to the non-null buttons, then map each slot
+    // back to its button index so the layout bounds are not off by one.
+    std::vector<std::size_t> activeButtons;
+    activeButtons.reserve(buttons_.size());
+    for (std::size_t i = 0; i < buttons_.size(); ++i) {
+        const std::unique_ptr<CxButton>& button = buttons_[i];
         if (button != nullptr) {
             MeasureContext childMeasure{ctx.aspect, bounds.halfWidth * 2.0f, bounds.halfHeight * 2.0f};
             childMeasures.push_back(button->measure(childMeasure));
+            activeButtons.push_back(i);
         }
     }
 
-    std::vector<LayoutRect> slots(buttons_.size());
+    std::vector<LayoutRect> slots(activeButtons.size());
     CxConstraints constraints;
     constraints.direction = direction_;
     constraints.gap = 0.04f;
     constraints.crossAlign = CxAlign::Center;
     layoutStack(bounds, constraints, childMeasures.data(), slots.data(), static_cast<int>(slots.size()));
 
-    for (std::size_t i = 0; i < buttons_.size(); ++i) {
-        if (buttons_[i] != nullptr) {
-            buttons_[i]->setLayer(CxUiLayer::Interactive + static_cast<int>(i));
-            buttons_[i]->layout(ctx, slots[i]);
-        }
+    for (std::size_t slot = 0; slot < activeButtons.size(); ++slot) {
+        const std::size_t index = activeButtons[slot];
+        buttons_[index]->setLayer(CxUiLayer::Interactive + static_cast<int>(index));
+        buttons_[index]->layout(ctx, slots[slot]);
     }
 }
 
@@ -230,6 +235,13 @@ CxUpdateResult CxButtonGroup::update(CxContext& ctx) {
 
     // Confirming with the keyboard is a click on the selected button, so it
     // gets the same press pulse: the button sinks and the flash ring runs.
+    // The index and the slot are validated first: a null button is legal
+    // elsewhere in this file, and specs_ must cover the index too.
+    if (selectedIndex_ < 0 || selectedIndex_ >= count
+        || selectedIndex_ >= static_cast<int>(specs_.size())
+        || buttons_[static_cast<std::size_t>(selectedIndex_)] == nullptr) {
+        return CxUpdateResult::None;
+    }
     buttons_[static_cast<std::size_t>(selectedIndex_)]->setPressed(true);
     postAction(specs_[static_cast<std::size_t>(selectedIndex_)].action);
     playCxUi(ctx, CxFeedback::Confirm);

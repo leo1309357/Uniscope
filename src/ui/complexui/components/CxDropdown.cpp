@@ -402,6 +402,10 @@ CxMeasureResult CxDropdown::measure(const MeasureContext& ctx) const {
 void CxDropdown::layout(const LayoutContext& ctx, const LayoutRect& bounds) {
     layoutAspect_ = ctx.aspect;
     setBounds(bounds);
+    // The visible option count depends on the bounds and the aspect. A resize
+    // while expanded can leave scrollOffset_ pointing past the last option,
+    // which the overlay's render loop would then read out of bounds.
+    syncScrollOffset();
 }
 
 void CxDropdown::render(const RenderContext& ctx) const {
@@ -563,6 +567,12 @@ CxUpdateResult CxDropdown::processKeyboardInput(CxContext& ctx) {
         syncScrollOffset();
         playCxUi(ctx, CxFeedback::Confirm);
         return CxUpdateResult::Consumed;
+    }
+    // An empty option list has nothing to cycle through, and the modulo below
+    // would divide by zero. advancePreview/advanceValue already carry this
+    // guard; the collapsed keyboard path must not be the one that crashes.
+    if (options_.empty()) {
+        return CxUpdateResult::None;
     }
     if (ctx.input->adjustLeft) {
         const int count = static_cast<int>(options_.size());

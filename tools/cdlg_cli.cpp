@@ -66,8 +66,14 @@ void dumpScript(const cdlg::DialogueScript& script) {
                 }
                 std::cout << '\n';
                 break;
+            case cdlg::InstructionKind::Expression:
+                std::cout << "    expr " << instruction.expression << '\n';
+                break;
             case cdlg::InstructionKind::End:
                 std::cout << "    end\n";
+                break;
+            default:
+                std::cout << "    <unknown " << static_cast<int>(instruction.kind) << ">\n";
                 break;
             }
         }

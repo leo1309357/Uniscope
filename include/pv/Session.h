@@ -42,6 +42,7 @@ enum class EventKind {
     FlagChanged,
     Branch,          // the timeline jumped
     Finished,
+    InstructionLimit, // the per-update instruction budget was exceeded; the timeline stopped
 };
 
 struct PvEvent {
@@ -78,6 +79,16 @@ class Session {
 public:
     Session() = default;
     Session(Database database, std::string scriptId);
+
+    // The session points script_ into a node of its OWN database_, so a
+    // plain copy would leave the copy's script_ pointing into the SOURCE's
+    // database - a dangling self-reference the moment the source dies.
+    // Copies are deleted; a move re-finds the script inside the moved-in
+    // database so the invariant holds on the new owner.
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+    Session(Session&& other) noexcept;
+    Session& operator=(Session&& other) noexcept;
 
     // Starts the script from its entry beat. False when the id is unknown.
     bool start();

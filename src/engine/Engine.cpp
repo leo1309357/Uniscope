@@ -9,6 +9,7 @@
 
 #include "uniscope/pal/Clock.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -116,9 +117,14 @@ FrameInfo Engine::step(bool advance) {
         info.nowSeconds = platform_->clock().nowSeconds();
     }
     // The first frame has no previous timestamp, so it reports a zero delta
-    // rather than the whole time since the process started.
+    // rather than the whole time since the process started. The delta is
+    // clamped like the renderer's frame-time EMA (0.25s): a window drag, a
+    // breakpoint or an alt-tab would otherwise hand the scripts and the UI one
+    // enormous step - a pv hold decrements in a single jump and animation
+    // blends complete instantly. Physics keeps its own FixedClock budget.
     if (haveLastSeconds_ && info.nowSeconds > lastSeconds_) {
-        info.deltaSeconds = static_cast<float>(info.nowSeconds - lastSeconds_);
+        info.deltaSeconds =
+            std::min(static_cast<float>(info.nowSeconds - lastSeconds_), 0.25f);
     }
     lastSeconds_ = info.nowSeconds;
     haveLastSeconds_ = true;

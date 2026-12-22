@@ -10,6 +10,7 @@
 
 #include "uniscope/pal/Paths.h"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -48,7 +49,7 @@ private:
     AppIdentity identity_;
     std::string sandboxRoot_;
     mutable AppPaths paths_;
-    mutable bool initialized_ = false;
+    mutable std::once_flag initOnce_;
 };
 
 } // namespace uniscope::pal

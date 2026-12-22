@@ -15,6 +15,39 @@ Session::Session(Database database, std::string scriptId)
     : database_(std::move(database)),
       scriptId_(std::move(scriptId)) {}
 
+Session::Session(Session&& other) noexcept {
+    *this = std::move(other);
+}
+
+Session& Session::operator=(Session&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    database_ = std::move(other.database_);
+    scriptId_ = std::move(other.scriptId_);
+    state_ = other.state_;
+    beatIndex_ = other.beatIndex_;
+    instructionIndex_ = other.instructionIndex_;
+    beatId_ = std::move(other.beatId_);
+    currentDialogueId_ = std::move(other.currentDialogueId_);
+    holdRemaining_ = other.holdRemaining_;
+    pendingCard_ = std::move(other.pendingCard_);
+    flags_ = std::move(other.flags_);
+    events_ = std::move(other.events_);
+    pendingEvents_ = std::move(other.pendingEvents_);
+    // Re-find rather than copy the pointer: unordered_map's move CONSTRUCTOR
+    // keeps element addresses, but move ASSIGNMENT makes no such guarantee,
+    // and script_ must always point into THIS session's own database_.
+    script_ = state_ != SessionState::Finished
+        ? database_.findScript(scriptId_)
+        : nullptr;
+    if (script_ == nullptr) {
+        state_ = SessionState::Finished;
+    }
+    other.reset();
+    return *this;
+}
+
 bool Session::start() {
     reset();
     script_ = database_.findScript(scriptId_);
@@ -166,6 +199,9 @@ void Session::runInstructions() {
     int instructionsRun = 0;
     while (true) {
         if (++instructionsRun > kMaxInstructionsPerUpdate) {
+            // A branch loop with no exit would otherwise stall the frame.
+            // Report why the timeline stopped before the usual Finished event.
+            emit(EventKind::InstructionLimit);
             finish();
             return;
         }

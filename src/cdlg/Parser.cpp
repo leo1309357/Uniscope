@@ -771,6 +771,14 @@ ParseResult parseFile(const std::string& path) {
 
     std::ostringstream buffer;
     buffer << input.rdbuf();
+    // A read that failed mid-file (I/O error, lock, truncation) must not be
+    // parsed as a complete source: a cut right after a whole block would
+    // otherwise load half a database and report success.
+    if (input.bad()) {
+        ParseResult result;
+        result.errors.push_back({0, 0, path, "failed to read file"});
+        return result;
+    }
     return parseString(buffer.str(), path);
 }
 

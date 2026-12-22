@@ -1,0 +1,259 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\CxComponent.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\CxComponentUtil.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\CxKeyLabel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\CxLocalization.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\CxTypes.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\collision\CxClipRegion.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\collision\CxCollisionShape.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\collision\CxHitTestTree.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxArchiveNameRow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxArchiveToggleRow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxArchivesBrowsePanel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxArchivesDeletePanel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxArchivesEditPanel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxBackgroundFill.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxBadge.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxBgmPlayerWidget.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxButton.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxButtonGroup.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxChangelogPanel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxCheckbox.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxControlBindingRowComponent.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxDropdown.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxHeading.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxHyperlink.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxImage.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxLongText.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxMainMenuSubtitle.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxMainMenuTitle.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxMenuDualTextRow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxMenuListGroup.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxMenuRow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxMenuTextRow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxPanel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxPauseMenu.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxProgressBar.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxResetControlsRowComponent.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxSeparator.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxSettingsFieldRow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxShortText.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxSlider.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxSlotGrid.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxSlotStrip.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxSpacer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxTabGroup.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxTextField.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\components\CxTextLabel.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\containers\CxContainer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\containers\CxGridContainer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\containers\CxOverlayContainer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\containers\CxScrollContainer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\containers\CxSlotContainer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\containers\CxWindow.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxBackgroundLayerDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxBgmPlayerDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxHighlightDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxIconDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxMusicPlayerDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxPanelDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\draw\CxSurfaceDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\effectors\CxEffectorHost.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\effectors\builtin\CxFadeEffector.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\effectors\builtin\CxPulseEffector.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\effectors\builtin\CxSlideEffector.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\hud\CxHudDraw.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\hud\CxHudLayout.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\hud\CxHudSlots.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\input\CxFocusManager.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\input\CxPointer.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\input\CxPointerModal.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\input\CxTooltip.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\layout\CxAnchorLayout.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\layout\CxLayoutEngine.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\layout\CxResponsiveLayout.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\layout\CxUiScale.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\layout\CxViewport.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\loading\CxClockLoadingAnimation.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\text\CxRichText.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\text\CxScrollingText.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\text\CxText.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\text\CxTextWrap.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\theme\CxTheme.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="C:\personal\Uniscope\src\ui\complexui\views\CxLoadingWorldView.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <CustomBuild Include="C:\personal\Uniscope\CMakeLists.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Source Files">
+      <UniqueIdentifier>{DA0E40D8-9A35-3659-AD22-C7D987589F0A}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

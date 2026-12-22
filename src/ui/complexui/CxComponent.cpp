@@ -8,10 +8,17 @@
 #include "CxComponent.h"
 #include "../../gfx/Renderer2D.h"
 
+#include "input/CxFocusManager.h"
 #include "input/CxPointer.h"
 #include "input/CxTooltip.h"
 
 namespace uniscope::complexui {
+
+CxComponent::~CxComponent() {
+    // A focused component can be destroyed before the manager that tracks it;
+    // let every live manager forget the pointer instead of handing it back.
+    CxFocusManager::forget(this);
+}
 
 CxMeasureResult CxComponent::measure(const MeasureContext& ctx) const {
     (void)ctx;

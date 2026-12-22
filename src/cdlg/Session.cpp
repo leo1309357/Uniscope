@@ -51,6 +51,7 @@ void Session::reset() {
     pendingFlags_.clear();
     pendingSignals_.clear();
     stepIndex_ = 0;
+    instructionLimitHit_ = false;
 }
 
 bool Session::isActive() const {
@@ -286,9 +287,12 @@ void Session::processUntilPause() {
             }
 
             if (++instructionsRun > kMaxInstructionsPerResume) {
+                // A goto loop with no pause would otherwise spin forever.
+                // Stop the session, but keep flags/signals already queued:
+                // the host drains them after this call and the effects of
+                // instructions before the cutoff still belong to the player.
+                instructionLimitHit_ = true;
                 finish();
-                pendingFlags_.clear();
-                pendingSignals_.clear();
                 return;
             }
             if (changedNode) {

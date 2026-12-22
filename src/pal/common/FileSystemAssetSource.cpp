@@ -51,8 +51,23 @@ std::string FileSystemAssetSource::resolve(const std::string& logicalPath) const
     if (rootPath_.empty()) {
         return logicalPath;
     }
+    const std::filesystem::path relative = std::filesystem::u8path(logicalPath);
+    // Logical asset paths are always relative to the asset root. An absolute
+    // path or one that climbs out of the root with '..' would let script or
+    // save content address arbitrary files, so reject it.
+    if (relative.is_absolute() || relative.has_root_name() || relative.has_root_directory()) {
+        return {};
+    }
+    const std::filesystem::path normalized = relative.lexically_normal();
+    if (normalized.empty()) {
+        return {};
+    }
+    const std::filesystem::path first = *normalized.begin();
+    if (first == "..") {
+        return {};
+    }
     std::filesystem::path path = std::filesystem::u8path(rootPath_);
-    path /= std::filesystem::u8path(logicalPath);
+    path /= normalized;
     return path.u8string();
 }
 
@@ -145,7 +160,11 @@ bool FileSystemAssetSource::resolveToOsPath(
     if (out == nullptr) {
         return false;
     }
-    *out = resolve(logicalPath);
+    const std::string resolved = resolve(logicalPath);
+    if (resolved.empty()) {
+        return false;
+    }
+    *out = resolved;
     return true;
 }
 

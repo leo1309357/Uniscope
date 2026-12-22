@@ -25,6 +25,25 @@
 
 namespace uniscope::complexui {
 
+namespace {
+
+// The pointer modal is a single-update-pass concept: a dropdown reads it while
+// it is being updated, and nothing outside that pass should see it. Clearing it
+// on every exit path (including the many early returns below) keeps a stale
+// modal from leaking into the next frame or the next screen, which is what the
+// old per-widget pointer did. The storage itself lives in CxContext, so the
+// pointer stays valid even if this tab group is destroyed.
+struct ScopedPointerModalClear {
+    CxContext& ctx;
+    ~ScopedPointerModalClear() {
+        if (ctx.pointerModal == &ctx.pointerModalStorage) {
+            ctx.pointerModal = nullptr;
+        }
+    }
+};
+
+} // namespace
+
 CxTabGroup::CxTabGroup(CxTabGroupSpec spec)
     : title_(std::move(spec.title)),
       pages_(std::move(spec.pages)) {
@@ -57,6 +76,21 @@ void CxTabGroup::reset() {
     lastHoverRow_ = -1;
     scrollOffset_ = 0;
     collapseAllDropdowns();
+}
+
+// Leaves off a page are only drained for the active page by consumeRowActions;
+// discard the old page's pending actions when switching away so they cannot be
+// delivered later to the wrong screen.
+void CxTabGroup::discardPageActions() {
+    if (pages_.empty()) {
+        return;
+    }
+    CxTabGroupPage& page = pages_[static_cast<std::size_t>(activePage_)];
+    for (const std::unique_ptr<CxComponent>& row : page.rows) {
+        if (row != nullptr) {
+            row->consumeAction();
+        }
+    }
 }
 
 std::optional<CxAction> CxTabGroup::consumeRowActions() {
@@ -128,6 +162,7 @@ void CxTabGroup::changePage(CxContext& context, int direction) {
     }
 
     collapseAllDropdowns();
+    discardPageActions();
     activePage_ = (activePage_ + direction + static_cast<int>(pages_.size())) % static_cast<int>(pages_.size());
     selectedRow_ = -1;
     scrollOffset_ = 0;
@@ -283,10 +318,10 @@ void CxTabGroup::syncPointerModal(CxContext& ctx) {
     }
 
     const CxResponsiveLayout layout = CxResponsiveLayout::fromAspect(ctx.aspect);
-    pointerModal_.backdropBounds = contentBounds(layout);
-    pointerModal_.interactionBounds = expanded->rowDropdownInteractionBounds();
+    ctx.pointerModalStorage.backdropBounds = contentBounds(layout);
+    ctx.pointerModalStorage.interactionBounds = expanded->rowDropdownInteractionBounds();
     pointerModalActive_ = true;
-    ctx.pointerModal = &pointerModal_;
+    ctx.pointerModal = &ctx.pointerModalStorage;
     hoverRow_ = expandedIndex;
 }
 
@@ -346,6 +381,7 @@ int CxTabGroup::rowIndexAtPointer(const CxResponsiveLayout& layout, const Pointe
 }
 
 CxUpdateResult CxTabGroup::updatePointer(CxContext& ctx, const LayoutRect& bounds) {
+    ScopedPointerModalClear modalClear{ctx};
     (void)bounds;
     if (!ctx.input->pointer.valid || pages_.empty()) {
         hoverTab_ = -1;
@@ -396,6 +432,7 @@ CxUpdateResult CxTabGroup::updatePointer(CxContext& ctx, const LayoutRect& bound
     if (hoverTab_ >= 0 && pointerClicked(ctx.input->pointer)) {
         if (hoverTab_ != activePage_) {
             collapseAllDropdowns();
+            discardPageActions();
             activePage_ = hoverTab_;
             selectedRow_ = -1;
             scrollOffset_ = 0;
@@ -409,7 +446,6 @@ CxUpdateResult CxTabGroup::updatePointer(CxContext& ctx, const LayoutRect& bound
     }
 
     if (hoverRow_ >= 0) {
-        const int hoverSlot = hoverRow_ - scrollOffset_;
         if (pointerClicked(ctx.input->pointer)) {
             if (selectedRow_ != hoverRow_) {
                 collapseAllDropdowns();
@@ -418,9 +454,12 @@ CxUpdateResult CxTabGroup::updatePointer(CxContext& ctx, const LayoutRect& bound
             syncScrollToSelection();
             layoutRows({ctx.aspect});
             syncRowSelection();
-            if (hoverSlot >= 0 && hoverSlot < static_cast<int>(rowBounds_.size())) {
+            // syncSelection() may have scrolled the list; resolve the clicked
+            // row's slot against the bounds layoutRows() just produced.
+            const int clickSlot = hoverRow_ - scrollOffset_;
+            if (clickSlot >= 0 && clickSlot < static_cast<int>(rowBounds_.size())) {
                 if (CxComponent* row = selectedComponent(); row != nullptr) {
-                    const CxUpdateResult rowResult = row->updatePointer(ctx, rowBounds_[static_cast<std::size_t>(hoverSlot)]);
+                    const CxUpdateResult rowResult = row->updatePointer(ctx, rowBounds_[static_cast<std::size_t>(clickSlot)]);
                     if (rowResult != CxUpdateResult::None) {
                         if (expandedDropdownRow() != nullptr) {
                             syncPointerModal(ctx);
@@ -433,6 +472,7 @@ CxUpdateResult CxTabGroup::updatePointer(CxContext& ctx, const LayoutRect& bound
             return CxUpdateResult::Consumed;
         }
 
+        const int hoverSlot = hoverRow_ - scrollOffset_;
         if (pointerOver(contentBounds(layout), ctx.input->pointer) && ctx.input->pointer.scrollY != 0.0f) {
             CxTabGroupPage& page = pages_[static_cast<std::size_t>(activePage_)];
             if (hoverRow_ >= 0 && hoverRow_ < static_cast<int>(page.rows.size())
@@ -473,6 +513,7 @@ void CxTabGroup::updateBgmPlayer(CxContext& context) {
 }
 
 CxUpdateResult CxTabGroup::update(CxContext& context) {
+    ScopedPointerModalClear modalClear{context};
     updateBgmPlayer(context);
     if (bgmPlayer_ != nullptr && context.input->pointer.valid) {
         const CxUpdateResult bgmPointer = bgmPlayer_->updatePointer(context, bgmPlayer_->bounds());

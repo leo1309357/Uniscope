@@ -21,6 +21,7 @@
 #include "uniscope/pal/Window.h"
 
 #include "../PalBackend.h"
+#include "../GlfwRuntime.h"
 #include "../common/FileSystemAssetSource.h"
 #include "../common/StdPathProvider.h"
 
@@ -44,13 +45,19 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// posix_spawn's environment argument; the helper below passes the process
+// environment through unchanged.
+extern char** environ;
 #endif
 
 namespace uniscope::pal {
 
 namespace {
-
-bool gGlfwInitialized = false;
 
 void appendUtf8(std::string& out, unsigned int codepoint) {
     if (codepoint >= 0xD800 && codepoint <= 0xDFFF) {
@@ -110,6 +117,30 @@ void applyOpenGlContextHints(int msaaSamples) {
 #endif
     glfwWindowHint(GLFW_SAMPLES, msaaSamples > 0 ? msaaSamples : 0);
 }
+
+#if !defined(_WIN32)
+// Hands the URL to the platform's helper tool as a single argv entry.
+// std::system would run the concatenation through /bin/sh, and no amount of
+// quoting makes that safe against a URL carrying `$(...)`, backticks or
+// embedded quotes - a content-supplied URL (a hyperlink in a changelog, a
+// link from a save) would become arbitrary command execution. posix_spawnp
+// never starts a shell, so the URL can only ever be an argument.
+bool openWithoutShell(const char* tool, const std::string& url) {
+    char* const argv[] = {
+        const_cast<char*>(tool),
+        const_cast<char*>(url.c_str()),
+        nullptr};
+    pid_t pid = 0;
+    if (posix_spawnp(&pid, tool, nullptr, nullptr, argv, environ) != 0) {
+        return false;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+#endif
 
 } // namespace
 
@@ -185,6 +216,10 @@ private:
     static void scrollCallback(GLFWwindow* window, double xOffset, double yOffset);
 
     GLFWwindow* window_ = nullptr;
+    // One reference into the process-wide GLFW refcount (pal/GlfwRuntime.h),
+    // held from a successful acquire in the constructor - even when the window
+    // creation itself failed, the destructor is what gives it back.
+    bool glfwRefOwned_ = false;
     bool focused_ = true;
     bool iconified_ = false;
     WindowMode displayMode_ = WindowMode::Windowed;
@@ -204,13 +239,17 @@ private:
 GlfwWindowBackend::GlfwWindowBackend(const WindowDesc& desc, std::string* error)
     : windowedWidth_(desc.width > 0 ? desc.width : 1280),
       windowedHeight_(desc.height > 0 ? desc.height : 720) {
-    if (!gGlfwInitialized && !glfwInit()) {
+    // One refcounted reference for this window (see pal/GlfwRuntime.h): the
+    // window can now outlive the platform that created it - and vice versa -
+    // without either terminating GLFW under the other. The error callback is
+    // installed by the first acquire, so this path reports failures too.
+    if (!detail::glfwAcquire()) {
         if (error != nullptr) {
             *error = "Failed to initialize GLFW";
         }
         return;
     }
-    gGlfwInitialized = true;
+    glfwRefOwned_ = true;
 
     glfwDefaultWindowHints();
     applyOpenGlContextHints(desc.msaaSamples);
@@ -268,6 +307,12 @@ GlfwWindowBackend::~GlfwWindowBackend() {
     if (window_ != nullptr) {
         glfwDestroyWindow(window_);
         window_ = nullptr;
+    }
+    // The window goes before the reference, so GLFW is still up while its
+    // window is destroyed even when this is the last owner.
+    if (glfwRefOwned_) {
+        detail::glfwRelease();
+        glfwRefOwned_ = false;
     }
 }
 
@@ -482,14 +527,34 @@ bool GlfwWindowBackend::setMode(WindowMode mode, int width, int height, int refr
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
     const GLFWvidmode* videoMode = monitor != nullptr ? glfwGetVideoMode(monitor) : nullptr;
 
+    // Borderless covers the monitor and fullscreen needs its mode; without a
+    // monitor neither can be honoured, and reporting success while leaving the
+    // window unchanged would poison displayMode_ for every later transition.
+    if (mode != WindowMode::Windowed && (monitor == nullptr || videoMode == nullptr)) {
+        return false;
+    }
+
     if (displayMode_ == WindowMode::Windowed) {
         storeWindowedPlacement();
     }
 
+    const auto fallbackWidth = [&]() {
+        if (windowedWidth_ > 0) {
+            return windowedWidth_;
+        }
+        return videoMode != nullptr ? videoMode->width : 1280;
+    };
+    const auto fallbackHeight = [&]() {
+        if (windowedHeight_ > 0) {
+            return windowedHeight_;
+        }
+        return videoMode != nullptr ? videoMode->height : 720;
+    };
+
     switch (mode) {
     case WindowMode::Windowed: {
-        int clampedWidth = width;
-        int clampedHeight = height;
+        int clampedWidth = width > 0 ? width : fallbackWidth();
+        int clampedHeight = height > 0 ? height : fallbackHeight();
         int targetX = windowedPosX_;
         int targetY = windowedPosY_;
         if (monitor != nullptr) {
@@ -501,8 +566,8 @@ bool GlfwWindowBackend::setMode(WindowMode mode, int width, int height, int refr
             if (workWidth > 0 && workHeight > 0) {
                 constexpr int kMarginX = 16;
                 constexpr int kMarginY = 64;
-                clampedWidth = std::max(320, std::min(width, workWidth - kMarginX));
-                clampedHeight = std::max(240, std::min(height, workHeight - kMarginY));
+                clampedWidth = std::max(320, std::min(clampedWidth, workWidth - kMarginX));
+                clampedHeight = std::max(240, std::min(clampedHeight, workHeight - kMarginY));
                 if (clampedWidth != width || clampedHeight != height) {
                     targetX = workX + (workWidth - clampedWidth) / 2;
                     targetY = workY + (workHeight - clampedHeight) / 2;
@@ -517,52 +582,62 @@ bool GlfwWindowBackend::setMode(WindowMode mode, int width, int height, int refr
         break;
     }
     case WindowMode::Borderless: {
-        if (videoMode != nullptr) {
-            int monitorX = 0;
-            int monitorY = 0;
-            glfwGetMonitorPos(monitor, &monitorX, &monitorY);
-            glfwSetWindowAttrib(window_, GLFW_DECORATED, GLFW_FALSE);
-            glfwSetWindowMonitor(
-                window_,
-                nullptr,
-                monitorX,
-                monitorY,
-                videoMode->width,
-                videoMode->height,
-                GLFW_DONT_CARE);
-        }
+        int monitorX = 0;
+        int monitorY = 0;
+        glfwGetMonitorPos(monitor, &monitorX, &monitorY);
+        glfwSetWindowAttrib(window_, GLFW_DECORATED, GLFW_FALSE);
+        glfwSetWindowMonitor(
+            window_,
+            nullptr,
+            monitorX,
+            monitorY,
+            videoMode->width,
+            videoMode->height,
+            GLFW_DONT_CARE);
         break;
     }
     case WindowMode::Fullscreen: {
-        if (monitor != nullptr) {
-            const int targetRefresh = refreshRate > 0
-                ? refreshRate
-                : (videoMode != nullptr ? videoMode->refreshRate : 60);
-            const bool alreadyFullscreen = displayMode_ == WindowMode::Fullscreen;
-            const bool resolutionChanged =
-                framebufferWidth() != width || framebufferHeight() != height;
+        const int targetWidth = width > 0 ? width : videoMode->width;
+        const int targetHeight = height > 0 ? height : videoMode->height;
+        const int targetRefresh = refreshRate > 0 ? refreshRate : videoMode->refreshRate;
+        const bool alreadyFullscreen = displayMode_ == WindowMode::Fullscreen;
+        // Compare against the WINDOW size, not the framebuffer size: on HiDPI
+        // displays the framebuffer is a multiple of the requested window size,
+        // so comparing pixels made every call look like a resolution change and
+        // flickered back through windowed mode before re-entering fullscreen.
+        int currentWidth = 0;
+        int currentHeight = 0;
+        glfwGetWindowSize(window_, &currentWidth, &currentHeight);
+        const bool resolutionChanged =
+            currentWidth != targetWidth || currentHeight != targetHeight;
 
-            if (alreadyFullscreen && resolutionChanged) {
-                const int restoreWidth = windowedWidth_ > 0 ? windowedWidth_ : width;
-                const int restoreHeight = windowedHeight_ > 0 ? windowedHeight_ : height;
-                glfwSetWindowMonitor(
-                    window_,
-                    nullptr,
-                    windowedPosX_,
-                    windowedPosY_,
-                    restoreWidth,
-                    restoreHeight,
-                    GLFW_DONT_CARE);
-            }
-
-            glfwSetWindowMonitor(window_, monitor, 0, 0, width, height, targetRefresh);
+        if (alreadyFullscreen && resolutionChanged) {
+            const int restoreWidth = windowedWidth_ > 0 ? windowedWidth_ : targetWidth;
+            const int restoreHeight = windowedHeight_ > 0 ? windowedHeight_ : targetHeight;
+            glfwSetWindowMonitor(
+                window_,
+                nullptr,
+                windowedPosX_,
+                windowedPosY_,
+                restoreWidth,
+                restoreHeight,
+                GLFW_DONT_CARE);
         }
+
+        glfwSetWindowMonitor(window_, monitor, 0, 0, targetWidth, targetHeight, targetRefresh);
         break;
     }
+    default:
+        return false;
     }
 
     displayMode_ = mode;
-    framebufferSizeCallback(window_, framebufferWidth(), framebufferHeight());
+    if (glfwGetCurrentContext() == window_) {
+        int bufferWidth = 0;
+        int bufferHeight = 0;
+        glfwGetFramebufferSize(window_, &bufferWidth, &bufferHeight);
+        glViewport(0, 0, std::max(0, bufferWidth), std::max(0, bufferHeight));
+    }
     return true;
 }
 
@@ -624,8 +699,18 @@ GfxCapabilities GlfwWindowBackend::queryGfxCapabilities() {
 }
 
 void GlfwWindowBackend::framebufferSizeCallback(GLFWwindow* window, int width, int height) {
-    (void)window;
-    glViewport(0, 0, width, height);
+    // Every window shares the GLFW callback table; only the backend that owns
+    // `window` (and whose context is current) may resize the viewport. Without
+    // this check a resize of one window would overwrite the viewport of
+    // whichever context happened to be current.
+    auto* self = static_cast<GlfwWindowBackend*>(glfwGetWindowUserPointer(window));
+    if (self == nullptr || self->window_ != window) {
+        return;
+    }
+    if (glfwGetCurrentContext() != window) {
+        return;
+    }
+    glViewport(0, 0, std::max(0, width), std::max(0, height));
 }
 
 void GlfwWindowBackend::windowFocusCallback(GLFWwindow* window, int focused) {
@@ -733,25 +818,23 @@ void GlfwWindowBackend::scrollCallback(GLFWwindow* window, double xOffset, doubl
 
 class GlfwDisplayEnumerator final : public IDisplayEnumerator {
 public:
-    GlfwDisplayEnumerator() {
-        int count = 0;
-        GLFWmonitor** monitors = glfwGetMonitors(&count);
-        if (monitors != nullptr && count > 0) {
-            monitors_.assign(monitors, monitors + count);
-        }
+    // Monitors are enumerated per query, never cached: GLFW invalidates a
+    // GLFWmonitor* the moment the display is disconnected, and a snapshot
+    // taken at construction would be dangling after any hotplug - the exact
+    // scenario an enumerator exists for (laptops docking, projectors). The
+    // array glfwGetMonitors returns is valid until the next configuration
+    // change, which is plenty for one synchronous query.
+    int displayCount() const override {
+        return monitorCount();
     }
-
-    ~GlfwDisplayEnumerator() override = default;
-
-    int displayCount() const override { return static_cast<int>(monitors_.size()); }
 
     DisplayMode currentMode(int displayIndex) const override {
         DisplayMode mode;
-        if (displayIndex < 0 || displayIndex >= static_cast<int>(monitors_.size())) {
+        GLFWmonitor* monitor = monitorAt(displayIndex);
+        if (monitor == nullptr) {
             return mode;
         }
-        if (const GLFWvidmode* videoMode =
-                glfwGetVideoMode(monitors_[static_cast<std::size_t>(displayIndex)])) {
+        if (const GLFWvidmode* videoMode = glfwGetVideoMode(monitor)) {
             mode.width = videoMode->width;
             mode.height = videoMode->height;
             mode.refreshRate = videoMode->refreshRate;
@@ -761,12 +844,12 @@ public:
 
     std::vector<DisplayMode> modes(int displayIndex) const override {
         std::vector<DisplayMode> result;
-        if (displayIndex < 0 || displayIndex >= static_cast<int>(monitors_.size())) {
+        GLFWmonitor* monitor = monitorAt(displayIndex);
+        if (monitor == nullptr) {
             return result;
         }
         int modeCount = 0;
-        const GLFWvidmode* videoModes =
-            glfwGetVideoModes(monitors_[static_cast<std::size_t>(displayIndex)], &modeCount);
+        const GLFWvidmode* videoModes = glfwGetVideoModes(monitor, &modeCount);
         if (videoModes == nullptr) {
             return result;
         }
@@ -777,10 +860,28 @@ public:
         return result;
     }
 
-    bool supportsExclusiveFullscreen() const override { return !monitors_.empty(); }
+    bool supportsExclusiveFullscreen() const override { return monitorCount() > 0; }
 
 private:
-    std::vector<GLFWmonitor*> monitors_;
+    static int monitorCount() {
+        int count = 0;
+        if (glfwGetMonitors(&count) == nullptr) {
+            return 0;
+        }
+        return count;
+    }
+
+    static GLFWmonitor* monitorAt(int displayIndex) {
+        if (displayIndex < 0) {
+            return nullptr;
+        }
+        int count = 0;
+        GLFWmonitor** monitors = glfwGetMonitors(&count);
+        if (monitors == nullptr || displayIndex >= count) {
+            return nullptr;
+        }
+        return monitors[displayIndex];
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -799,11 +900,9 @@ public:
             nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return reinterpret_cast<std::intptr_t>(result) > 32;
 #elif defined(__APPLE__)
-        const std::string command = "open \"" + url + "\"";
-        return std::system(command.c_str()) == 0;
+        return openWithoutShell("open", url);
 #else
-        const std::string command = "xdg-open \"" + url + "\" >/dev/null 2>&1";
-        return std::system(command.c_str()) == 0;
+        return openWithoutShell("xdg-open", url);
 #endif
     }
 };
@@ -820,9 +919,12 @@ public:
           paths_(AppIdentity{init_.appName, init_.organization, {}, init_.dataPackage, init_.assetNamespace}) {}
 
     ~GlfwPlatform() override {
-        if (gGlfwInitialized) {
-            glfwTerminate();
-            gGlfwInitialized = false;
+        // Releases the platform's own reference; GLFW itself stays up while
+        // any window (or the engine's GlSurface) still holds one, so a window
+        // outliving its platform is now safe instead of undefined behaviour.
+        if (glfwInitialized_) {
+            detail::glfwRelease();
+            glfwInitialized_ = false;
         }
         if (currentPlatform() == this) {
             setCurrentPlatform(nullptr);
@@ -830,23 +932,18 @@ public:
     }
 
     bool initialize(std::string* error) {
-        if (gGlfwInitialized) {
+        if (glfwInitialized_) {
             return true;
         }
-        glfwSetErrorCallback([](int code, const char* description) {
-            std::fprintf(
-                stderr,
-                "pal/glfw: error %d: %s\n",
-                code,
-                description != nullptr ? description : "");
-        });
-        if (!glfwInit()) {
+        // Brings GLFW up if this is the process's first owner and installs
+        // the error callback exactly once (see pal/GlfwRuntime.h).
+        if (!detail::glfwAcquire()) {
             if (error != nullptr) {
                 *error = "Failed to initialize GLFW";
             }
             return false;
         }
-        gGlfwInitialized = true;
+        glfwInitialized_ = true;
         return true;
     }
 
@@ -867,7 +964,7 @@ public:
     std::unique_ptr<IWindow> createWindow(
         const WindowDesc& desc,
         std::string* error) override {
-        if (!gGlfwInitialized && !initialize(error)) {
+        if (!glfwInitialized_ && !initialize(error)) {
             return nullptr;
         }
         auto window = std::make_unique<GlfwWindowBackend>(desc, error);
@@ -896,7 +993,7 @@ public:
     }
 
     std::unique_ptr<IDisplayEnumerator> createDisplayEnumerator() override {
-        if (!gGlfwInitialized) {
+        if (!glfwInitialized_) {
             return nullptr;
         }
         return std::make_unique<GlfwDisplayEnumerator>();
@@ -911,6 +1008,8 @@ private:
     StdClock clock_;
     StdLogSink log_;
     StdPathProvider paths_;
+    // This platform's own reference into the process-wide GLFW refcount.
+    bool glfwInitialized_ = false;
 };
 
 std::unique_ptr<IPlatform> createGlfwPlatform(const PlatformInit& init, std::string* error) {

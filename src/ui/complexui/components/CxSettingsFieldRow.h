@@ -82,6 +82,11 @@ private:
 
     void ensureDropdown(CxContext& ctx);
 
+    // Hands the apply requests a dropdown callback raised to the live frame
+    // context and clears them. Callbacks must never touch a CxContext that
+    // was captured when they were installed - see dropdownSettings_.
+    void flushPendingChangeRequests(CxContext& ctx);
+
     bool shouldProcessDropdownInput(const CxContext& ctx) const;
 
     void renderSliderRow(const RenderContext& ctx) const;
@@ -101,6 +106,18 @@ private:
 
     bool selected_ = false;
     bool sliderDragActive_ = false;
+
+    // The dropdown's callbacks are stored inside dropdown_ and outlive the
+    // frame that installed them, while CxContext belongs to the host and may
+    // be a per-frame temporary. They therefore capture the ROW (same lifetime
+    // as dropdown_) and talk to the settings store through this pointer,
+    // which ensureDropdown() refreshes every frame, instead of capturing the
+    // context by reference - a dangling &ctx that also wrote into it.
+    ICxSettings* dropdownSettings_ = nullptr;
+    // Apply requests raised by a callback between updates; flushed into the
+    // frame context by the next update()/updatePointer().
+    bool pendingApplyDisplay_ = false;
+    bool pendingApplyAudio_ = false;
 
 };
 

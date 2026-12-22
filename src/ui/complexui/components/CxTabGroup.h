@@ -71,6 +71,7 @@ private:
     const CxComponent* overlayOwner(int* rowIndex = nullptr) const;
     void syncPointerModal(CxContext& ctx);
     void clearPointerModal(CxContext& ctx);
+    void discardPageActions();
     std::optional<CxAction> consumeRowActions();
     int tabIndexAtPointer(const CxResponsiveLayout& layout, const PointerInput& pointer) const;
     int rowIndexAtPointer(const CxResponsiveLayout& layout, const PointerInput& pointer) const;
@@ -89,7 +90,6 @@ private:
     int lastHoverRow_ = -1;
     int scrollOffset_ = 0;
     int maxVisibleRows_ = 0;
-    CxPointerModal pointerModal_{};
     bool pointerModalActive_ = false;
     std::unique_ptr<CxBgmPlayerWidget> bgmPlayer_;
     CxPanelStyle panelStyle_ = CxPanelStyle::Standard;

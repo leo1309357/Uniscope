@@ -827,7 +827,18 @@ struct PhysicsWorld::Impl {
             b.velocity = {};
             b.angular_velocity = b.inv_mass = b.inv_inertia = 0;
         };
+        // Hard bound on TOI iterations per substep: complicated stacks or
+        // repeated zero-fraction hits can otherwise spin for a long time.
+        constexpr int kMaxSubstepIterations = 64;
+        int substepIterations = 0;
         while (remaining > 1e-7f) {
+            if (++substepIterations > kMaxSubstepIterations) {
+                ++statistics.toi_limit;
+                const float time = base_time + (kSubstep - remaining) * 60;
+                advance_bodies(remaining, time, pairs(remaining));
+                remaining = 0;
+                break;
+            }
             candidates = pairs(remaining);
             float first = 1;
             std::optional<Pair> collision;
@@ -858,8 +869,13 @@ struct PhysicsWorld::Impl {
                 for (const auto& [slot, id] : island) {
                     used = std::max(used, impact_counts[slot]);
                 }
-                if (used >= 4 || limited) {
+                if (limited || (used >= 4 && !island.empty())) {
                     ++statistics.toi_limit;
+                }
+                // An empty island means the pair has no dynamic body (for
+                // example kinematic vs static). There is nothing to park or
+                // count, so let the normal advance path resolve the pair.
+                if (!island.empty() && (used >= 4 || limited)) {
                     // Conservative advancement already proved this prefix
                     // safe. Stop the island there, while unrelated bodies
                     // keep the remainder of the step.

@@ -24,6 +24,7 @@
 #include "uniscope/engine/Localization.h"
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -72,9 +73,21 @@ public:
     std::vector<std::string> dialogueIds() const;
     std::vector<std::string> timelineIds() const;
 
+    // Called right before the library's contents are dropped (clear) or
+    // replaced (loadDirectory), so a borrower that holds pointers INTO the
+    // packages - a live cdlg::Session's script pointer - can let go first.
+    // Without this, clearing a library under a paused conversation leaves the
+    // session dereferencing freed database nodes. One borrower per library:
+    // ScriptRuntime registers itself in setLibrary() and unregisters in its
+    // destructor. Passing an empty callback unregisters.
+    void setInvalidateCallback(std::function<void()> callback) const;
+
 private:
     cdlg::Database dialogues_;
     pv::Database timelines_;
+    // Mutable because the library is handed around as const& while the
+    // callback itself does not change what the packages contain.
+    mutable std::function<void()> invalidate_;
 };
 
 // Runs one timeline and the dialogue it hands over to.
@@ -87,6 +100,12 @@ class ScriptRuntime {
 public:
     ScriptRuntime() = default;
     explicit ScriptRuntime(const ScriptLibrary* library);
+    // Unregisters the invalidation callback from the borrowed library, so a
+    // library that outlives its runtime never calls into a dead one.
+    ~ScriptRuntime();
+
+    ScriptRuntime(const ScriptRuntime&) = delete;
+    ScriptRuntime& operator=(const ScriptRuntime&) = delete;
 
     // The library is borrowed, not owned, and must outlive the runtime.
     void setLibrary(const ScriptLibrary* library);
@@ -102,6 +121,11 @@ public:
     bool timelineFinished() const;
     const std::string& timelineId() const { return timelineId_; }
     const pv::Session& timeline() const { return timeline_; }
+    // Reports that the music a `wait_music` instruction is waiting on has
+    // ended. The forward is the only exit: timeline() hands out a const
+    // session, so without it a host driving the runtime through the engine
+    // can never release the wait and the timeline parks forever.
+    void releaseMusicWait();
     void setFlag(const std::string& key, const std::string& value);
     void clearFlag(const std::string& key);
     std::string flagValue(const std::string& key) const;

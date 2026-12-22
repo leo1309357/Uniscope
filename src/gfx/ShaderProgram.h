@@ -34,6 +34,9 @@ public:
     // batch a dozen times while almost every uniform (fog, light direction,
     // ambient) is set once per frame, so the redundant glUniform traffic was
     // the same class of waste the once-per-frame render-target query removed.
+    // A set* that does need to upload temporarily binds this program if another
+    // one is current, then restores the previous binding, so a cached skip can
+    // never mask a write that would land in the wrong program.
     void setFloat(const char* name, float value) const;
     void setInt(const char* name, int value) const;
     void setVec2(const char* name, float x, float y) const;
@@ -67,6 +70,20 @@ private:
     };
 
     UniformSlot& uniformSlot(const char* name) const;
+
+    // Temporarily makes this program current for one uniform upload, restoring
+    // the previously bound program afterwards.
+    class ScopedCurrent {
+    public:
+        explicit ScopedCurrent(const ShaderProgram& program);
+        ~ScopedCurrent();
+        ScopedCurrent(const ScopedCurrent&) = delete;
+        ScopedCurrent& operator=(const ScopedCurrent&) = delete;
+
+    private:
+        GLuint previous_ = 0;
+        bool switched_ = false;
+    };
 
     GlResourceContext resourceContext_;
     GLuint id_ = 0;

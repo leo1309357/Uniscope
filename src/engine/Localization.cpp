@@ -20,6 +20,9 @@ namespace {
 // A UTF-8 byte order mark on the first line. Editors on Windows like to add
 // one, and a BOM on the header would make the "key" column unrecognised.
 constexpr char kUtf8Bom[] = "\xEF\xBB\xBF";
+// Upper bound on memoised missing-key echoes. Missing keys are a content bug,
+// not runtime data, so a full cache means something is generating keys.
+constexpr std::size_t kMaxMissingEchoEntries = 256;
 
 std::string toLowerAscii(std::string_view text) {
     std::string lowered;
@@ -278,7 +281,10 @@ Language resolveLanguage(std::string_view code) {
 bool Localization::loadFromText(std::string_view text, LocalizationReport* report) {
     LocalizationReport collected;
     entries_.clear();
-    missing_.clear();
+    {
+        std::lock_guard<std::mutex> lock(missingMutex_);
+        missing_.clear();
+    }
 
     if (text.substr(0, 3) == kUtf8Bom) {
         text.remove_prefix(3);
@@ -445,7 +451,10 @@ bool Localization::loadFromFile(const std::string& path, LocalizationReport* rep
             *report = std::move(failed);
         }
         entries_.clear();
-        missing_.clear();
+        {
+            std::lock_guard<std::mutex> lock(missingMutex_);
+            missing_.clear();
+        }
         return false;
     }
     std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -457,7 +466,10 @@ bool Localization::setText(std::string_view key, Entry values) {
         return false;
     }
     std::string owned(key);
-    missing_.erase(owned);
+    {
+        std::lock_guard<std::mutex> lock(missingMutex_);
+        missing_.erase(owned);
+    }
     entries_.insert_or_assign(std::move(owned), std::move(values));
     ++epoch_;
     return true;
@@ -527,9 +539,14 @@ const std::string* Localization::cellOf(const Values* values, Language language)
 const std::string& Localization::missingEcho(std::string_view key) const {
     // Neither a translation nor a source string: echo the key, so the screen
     // shows which entry is missing instead of going blank.
+    static const std::string kOverflowFallback;
+    std::lock_guard<std::mutex> lock(missingMutex_);
     const auto cached = missing_.find(std::string(key));
     if (cached != missing_.end()) {
         return cached->second;
+    }
+    if (missing_.size() >= kMaxMissingEchoEntries) {
+        return kOverflowFallback;
     }
     return missing_.emplace(std::string(key), std::string(key)).first->second;
 }

@@ -10,7 +10,7 @@
 #include "../gfx/GlCompat.h"
 
 #if !defined(__ANDROID__)
-#include <GLFW/glfw3.h>
+#include "../pal/GlfwRuntime.h"
 #endif
 
 namespace uniscope::d2 {
@@ -35,9 +35,14 @@ int GlSurface::framebufferHeight() const {
 }
 #else
 GlSurface::GlSurface(int width, int height, const char* title, int msaaSamples, bool visible) {
-    if (!glfwInit()) {
+    // GLFW's lifetime is a process-wide refcount shared with the PAL backend
+    // (see pal/GlfwRuntime.h): this surface is one owner, not the owner, so a
+    // PAL platform outliving this window - or the other way round - can no
+    // longer terminate GLFW under the other's feet.
+    if (!pal::detail::glfwAcquire()) {
         return;
     }
+    glfwRefOwned_ = true;
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
@@ -47,6 +52,7 @@ GlSurface::GlSurface(int width, int height, const char* title, int msaaSamples, 
 
     window_ = glfwCreateWindow(width, height, title, nullptr, nullptr);
     if (window_ == nullptr) {
+        // The destructor releases the reference taken above.
         return;
     }
 
@@ -61,6 +67,10 @@ GlSurface::~GlSurface() {
     if (window_ != nullptr) {
         glfwDestroyWindow(window_);
         window_ = nullptr;
+    }
+    if (glfwRefOwned_) {
+        pal::detail::glfwRelease();
+        glfwRefOwned_ = false;
     }
 }
 

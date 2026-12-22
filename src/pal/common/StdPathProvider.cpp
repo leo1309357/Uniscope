@@ -248,11 +248,7 @@ StdPathProvider::StdPathProvider(AppIdentity identity, std::string sandboxRoot)
       sandboxRoot_(std::move(sandboxRoot)) {}
 
 void StdPathProvider::initialize() const {
-    if (initialized_) {
-        return;
-    }
-    initialized_ = true;
-
+    std::call_once(initOnce_, [this]() {
     const std::filesystem::path exeDir = executableDirectory();
     paths_.executableDir = exeDir.u8string();
 
@@ -402,6 +398,7 @@ void StdPathProvider::initialize() const {
     paths_.cacheDir = (root / "cache").u8string();
 #endif
     paths_.logDir = paths_.userDataDir;
+    });
 }
 
 AppPaths StdPathProvider::paths() const {

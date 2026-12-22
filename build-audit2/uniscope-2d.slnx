@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Solution>
+	<Configurations>
+		<BuildType Name="Debug"/>
+		<BuildType Name="Release"/>
+		<BuildType Name="MinSizeRel"/>
+		<BuildType Name="RelWithDebInfo"/>
+		<Platform Name="x64"/>
+	</Configurations>
+	<Project Path="Uniscope2D-Physics.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="d06e7ccf-53ef-3df5-bedf-c1d726fcc2ca">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="Uniscope2D-Scripts.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="fe2c50d7-5491-37cc-a2eb-8882f86c2301">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="glad.vcxproj"/>
+		<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+		<BuildDependency Project="stb_image.vcxproj"/>
+		<BuildDependency Project="uniscope-2d.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="Uniscope2D-Smoke.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="280758e6-1fe2-35af-ab7b-ede541ec0159">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="glad.vcxproj"/>
+		<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+		<BuildDependency Project="stb_image.vcxproj"/>
+		<BuildDependency Project="uniscope-2d.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="cdlg-cli.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="9c0b55ed-e322-3274-aba0-f7609c27588d">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="glad.vcxproj"/>
+		<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+		<BuildDependency Project="stb_image.vcxproj"/>
+		<BuildDependency Project="uniscope-2d.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="complexui.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="a67e08eb-7c1f-3893-92df-98e424f6bd3d">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="glad.vcxproj"/>
+		<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+		<BuildDependency Project="stb_image.vcxproj"/>
+		<BuildDependency Project="uniscope-2d.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="glad.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="7efd97e9-746e-3309-98f6-aa7fc554b9d5">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Project Path="pv-cli.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="44d00893-2e7f-3563-ab6b-32f3b0efd391">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="glad.vcxproj"/>
+		<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+		<BuildDependency Project="stb_image.vcxproj"/>
+		<BuildDependency Project="uniscope-2d.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="stb_image.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="aa6ce530-1ccb-3d1b-b890-bd86534cae61">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Project Path="uniscope-2d.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="850864bc-d8af-3e65-9d79-09d8e9533618">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="glad.vcxproj"/>
+		<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+		<BuildDependency Project="stb_image.vcxproj"/>
+		<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+	</Project>
+	<Project Path="uniscope-2d-physics.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="d474c6f7-2b9b-3892-bd67-9c15772ffa69">
+		<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Folder Name="/CMakePredefinedTargets/">
+		<Project Path="ALL_BUILD.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="400fd94a-5be4-3b72-abd8-0b104ce497ba" DefaultStartup="true">
+			<BuildDependency Project="Uniscope2D-Physics.vcxproj"/>
+			<BuildDependency Project="Uniscope2D-Scripts.vcxproj"/>
+			<BuildDependency Project="Uniscope2D-Smoke.vcxproj"/>
+			<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+			<BuildDependency Project="cdlg-cli.vcxproj"/>
+			<BuildDependency Project="complexui.vcxproj"/>
+			<BuildDependency Project="glad.vcxproj"/>
+			<BuildDependency Project="glfw/src/glfw.vcxproj"/>
+			<BuildDependency Project="pv-cli.vcxproj"/>
+			<BuildDependency Project="stb_image.vcxproj"/>
+			<BuildDependency Project="uniscope-2d.vcxproj"/>
+			<BuildDependency Project="uniscope-2d-physics.vcxproj"/>
+		</Project>
+		<Project Path="INSTALL.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="28a8e07a-0fc4-3474-a045-7aced051fb15">
+			<BuildDependency Project="ALL_BUILD.vcxproj"/>
+			<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+			<Build Solution="Debug|*" Project="false"/>
+			<Build Solution="Release|*" Project="false"/>
+			<Build Solution="MinSizeRel|*" Project="false"/>
+			<Build Solution="RelWithDebInfo|*" Project="false"/>
+		</Project>
+		<Project Path="ZERO_CHECK.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="bc395796-1264-3b98-8bcc-9ed9c1819402"/>
+	</Folder>
+	<Folder Name="/GLFW3/">
+		<Project Path="glfw/src/glfw.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="67bb0d0e-2566-3ee7-b8d0-f6b4a2a0ad9b">
+			<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+		</Project>
+		<Project Path="glfw/src/update_mappings.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="4f392014-642e-3e68-accd-b1d43521efb0">
+			<BuildDependency Project="ZERO_CHECK.vcxproj"/>
+			<Build Solution="Debug|*" Project="false"/>
+			<Build Solution="Release|*" Project="false"/>
+			<Build Solution="MinSizeRel|*" Project="false"/>
+			<Build Solution="RelWithDebInfo|*" Project="false"/>
+		</Project>
+	</Folder>
+</Solution>

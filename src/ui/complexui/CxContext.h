@@ -11,6 +11,7 @@
 #include "CxArchive.h"
 #include "CxInput.h"
 #include "CxSettings.h"
+#include "input/CxPointerModal.h"
 
 #include <functional>
 #include <memory>
@@ -36,7 +37,6 @@ enum class CxFeedback {
 };
 
 struct CxTooltipState;
-struct CxPointerModal;
 
 // Per-frame bridge between ComplexUI screens and the owning application.
 //
@@ -63,7 +63,13 @@ struct CxContext {
     CxSaveHealth saveHealth{};
     int capturedKey = -1;
     CxTooltipState* tooltip = nullptr;
+    // Active pointer modal for the current update pass, or nullptr. The
+    // storage lives here (not inside the widget that owns the dropdown) so a
+    // screen that is destroyed while the context is reused can never leave
+    // `pointerModal` pointing at freed memory; the setter rebinds the pointer
+    // to `&pointerModalStorage`.
     const CxPointerModal* pointerModal = nullptr;
+    CxPointerModal pointerModalStorage{};
     std::optional<std::string> requestOpenUrl;
     ICxMusicPlayer* musicPlayer = nullptr;
 
@@ -103,7 +109,10 @@ struct CxContext {
           saveHealth(std::move(other.saveHealth)),
           capturedKey(other.capturedKey),
           tooltip(other.tooltip),
-          pointerModal(other.pointerModal),
+          pointerModal(other.pointerModal == &other.pointerModalStorage
+                  ? &pointerModalStorage
+                  : other.pointerModal),
+          pointerModalStorage(other.pointerModalStorage),
           requestOpenUrl(std::move(other.requestOpenUrl)),
           musicPlayer(other.musicPlayer),
           requestKeyCapture(other.requestKeyCapture),
@@ -130,7 +139,10 @@ struct CxContext {
             saveHealth = std::move(other.saveHealth);
             capturedKey = other.capturedKey;
             tooltip = other.tooltip;
-            pointerModal = other.pointerModal;
+            pointerModalStorage = other.pointerModalStorage;
+            pointerModal = other.pointerModal == &other.pointerModalStorage
+                ? &pointerModalStorage
+                : other.pointerModal;
             requestOpenUrl = std::move(other.requestOpenUrl);
             musicPlayer = other.musicPlayer;
             requestKeyCapture = other.requestKeyCapture;

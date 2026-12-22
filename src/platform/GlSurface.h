@@ -40,6 +40,10 @@ public:
 private:
 #if !defined(__ANDROID__)
     GLFWwindow* window_ = nullptr;
+    // One reference into the process-wide GLFW refcount (pal/GlfwRuntime.h),
+    // taken when initialization succeeded - even if the window itself failed,
+    // the destructor is what gives the reference back.
+    bool glfwRefOwned_ = false;
 #endif
 };
 

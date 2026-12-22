@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -262,9 +264,15 @@ bool parseFloat(const std::string& text, float& out) {
     if (text.empty()) {
         return false;
     }
+    errno = 0;
     char* end = nullptr;
     const float value = std::strtof(text.c_str(), &end);
-    if (end == nullptr || *end != '\0') {
+    // strtof accepts the "inf"/"nan" literals and saturates an overflow to
+    // HUGE_VALF with ERANGE. Any of those poisons a duration or a coordinate
+    // downstream (`hold inf` parks the session forever, `shot nan` ships NaN
+    // to the host camera), so only finite in-range values parse - the same
+    // standard cdlg's parseNumber already holds.
+    if (end == nullptr || *end != '\0' || errno == ERANGE || !std::isfinite(value)) {
         return false;
     }
     out = value;
@@ -761,6 +769,14 @@ ParseResult parseFile(const std::string& path) {
 
     std::ostringstream buffer;
     buffer << input.rdbuf();
+    // A read that failed mid-file (I/O error, lock, truncation) must not be
+    // parsed as a complete source: a cut right after a whole block would
+    // otherwise load half a database and report success.
+    if (input.bad()) {
+        ParseResult result;
+        result.errors.push_back({0, 0, path, "failed to read file"});
+        return result;
+    }
     return parseString(buffer.str(), path);
 }
 

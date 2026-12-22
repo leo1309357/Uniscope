@@ -143,6 +143,46 @@ std::string readFileWithIncludes(const std::string& path, std::set<std::string>&
     return output;
 }
 
+// Cache of the currently bound program on this thread. All engine binding goes
+// through ShaderProgram, so tracking it here avoids a glGetIntegerv query for
+// every uniform upload while still letting ScopedCurrent restore the previous
+// binding. The cache is refreshed after a context generation change on Android
+// and on first use.
+struct BoundProgramState {
+    GLuint program = 0;
+    bool valid = false;
+#if defined(__ANDROID__)
+    std::uint64_t generation = 0;
+#endif
+};
+
+thread_local BoundProgramState tlsBoundProgram;
+
+GLuint boundProgram() {
+    bool stale = !tlsBoundProgram.valid;
+#if defined(__ANDROID__)
+    stale = stale || tlsBoundProgram.generation != glContextGeneration;
+#endif
+    if (stale) {
+        GLint current = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+        tlsBoundProgram.program = static_cast<GLuint>(current);
+        tlsBoundProgram.valid = true;
+#if defined(__ANDROID__)
+        tlsBoundProgram.generation = glContextGeneration;
+#endif
+    }
+    return tlsBoundProgram.program;
+}
+
+void rememberBoundProgram(GLuint program) {
+    tlsBoundProgram.program = program;
+    tlsBoundProgram.valid = true;
+#if defined(__ANDROID__)
+    tlsBoundProgram.generation = glContextGeneration;
+#endif
+}
+
 } // namespace
 
 ShaderProgram::ShaderProgram(const std::string& vertexPath, const std::string& fragmentPath) {
@@ -186,6 +226,10 @@ ShaderProgram::ShaderProgram(const std::string& vertexPath, const std::string& f
 
 ShaderProgram::~ShaderProgram() {
     if (id_ != 0 && resourceContext_.canDelete()) {
+        if (boundProgram() == id_) {
+            glUseProgram(0);
+            rememberBoundProgram(0);
+        }
         glDeleteProgram(id_);
     }
 }
@@ -198,6 +242,10 @@ ShaderProgram::ShaderProgram(ShaderProgram&& other) noexcept
 ShaderProgram& ShaderProgram::operator=(ShaderProgram&& other) noexcept {
     if (this != &other) {
         if (id_ != 0 && resourceContext_.canDelete()) {
+            if (boundProgram() == id_) {
+                glUseProgram(0);
+                rememberBoundProgram(0);
+            }
             glDeleteProgram(id_);
         }
 
@@ -209,8 +257,25 @@ ShaderProgram& ShaderProgram::operator=(ShaderProgram&& other) noexcept {
     return *this;
 }
 
+ShaderProgram::ScopedCurrent::ScopedCurrent(const ShaderProgram& program) {
+    previous_ = boundProgram();
+    if (previous_ != program.id_) {
+        glUseProgram(program.id_);
+        rememberBoundProgram(program.id_);
+        switched_ = true;
+    }
+}
+
+ShaderProgram::ScopedCurrent::~ScopedCurrent() {
+    if (switched_) {
+        glUseProgram(previous_);
+        rememberBoundProgram(previous_);
+    }
+}
+
 void ShaderProgram::use() const {
     glUseProgram(id_);
+    rememberBoundProgram(id_);
 }
 
 void ShaderProgram::setFloat(const char* name, float value) const {
@@ -218,6 +283,7 @@ void ShaderProgram::setFloat(const char* name, float value) const {
     if (slot.components == 1 && slot.kind == 0 && slot.value[0] == value) {
         return;
     }
+    ScopedCurrent current(*this);
     glUniform1f(slot.location, value);
     slot.value[0] = value;
     slot.components = 1;
@@ -230,6 +296,7 @@ void ShaderProgram::setInt(const char* name, int value) const {
     if (slot.components == 1 && slot.kind == 1 && slot.value[0] == asFloat) {
         return;
     }
+    ScopedCurrent current(*this);
     glUniform1i(slot.location, value);
     slot.value[0] = asFloat;
     slot.components = 1;
@@ -241,6 +308,7 @@ void ShaderProgram::setVec2(const char* name, float x, float y) const {
     if (slot.components == 2 && slot.kind == 0 && slot.value[0] == x && slot.value[1] == y) {
         return;
     }
+    ScopedCurrent current(*this);
     glUniform2f(slot.location, x, y);
     slot.value[0] = x;
     slot.value[1] = y;
@@ -254,6 +322,7 @@ void ShaderProgram::setVec3(const char* name, float x, float y, float z) const {
         && slot.value[0] == x && slot.value[1] == y && slot.value[2] == z) {
         return;
     }
+    ScopedCurrent current(*this);
     glUniform3f(slot.location, x, y, z);
     slot.value[0] = x;
     slot.value[1] = y;
@@ -268,6 +337,7 @@ void ShaderProgram::setVec4(const char* name, float x, float y, float z, float w
         && slot.value[0] == x && slot.value[1] == y && slot.value[2] == z && slot.value[3] == w) {
         return;
     }
+    ScopedCurrent current(*this);
     glUniform4f(slot.location, x, y, z, w);
     slot.value[0] = x;
     slot.value[1] = y;
@@ -285,6 +355,7 @@ void ShaderProgram::setVec3Array(const char* name, int count, const float* value
         return;
     }
     const UniformSlot& slot = uniformSlot(name);
+    ScopedCurrent current(*this);
     glUniform3fv(slot.location, count, values);
 }
 

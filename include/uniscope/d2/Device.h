@@ -27,6 +27,7 @@ public:
     Device& operator=(const Device&) = delete;
 
     bool valid() const;
+    // Only valid after valid() returned true; throws std::logic_error otherwise.
     Renderer2D& renderer();
     const Renderer2D& renderer() const;
     Context2D& context();

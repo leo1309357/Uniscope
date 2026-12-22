@@ -8,6 +8,7 @@
 #include "CxSlotContainer.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace uniscope::complexui {
 
@@ -27,7 +28,8 @@ void CxSlotContainer::assignSlot(std::size_t childIndex, const std::string& name
 }
 
 void CxSlotContainer::setSlotWeight(Slot slot, float weight) {
-    slotWeights_[slot] = weight;
+    // Negative or NaN weights would poison every slot height in layout().
+    slotWeights_[slot] = std::isfinite(weight) ? std::max(0.0f, weight) : 0.0f;
 }
 
 CxMeasureResult CxSlotContainer::measure(const MeasureContext& ctx) const {
@@ -52,7 +54,15 @@ void CxSlotContainer::layout(const LayoutContext& ctx, const LayoutRect& bounds)
     float headerWeight = slotWeights_.count(Slot::Header) ? slotWeights_.at(Slot::Header) : 0.15f;
     float contentWeight = slotWeights_.count(Slot::Content) ? slotWeights_.at(Slot::Content) : 0.70f;
     float footerWeight = slotWeights_.count(Slot::Footer) ? slotWeights_.at(Slot::Footer) : 0.15f;
-    const float totalWeight = headerWeight + contentWeight + footerWeight;
+    float totalWeight = headerWeight + contentWeight + footerWeight;
+    if (!(totalWeight > 0.0f)) {
+        // All-zero (or degenerate) weights fall back to the defaults instead
+        // of dividing by zero and spreading NaN through every child bound.
+        headerWeight = 0.15f;
+        contentWeight = 0.70f;
+        footerWeight = 0.15f;
+        totalWeight = 1.0f;
+    }
     const float fullHeight = bounds.halfHeight * 2.0f;
 
     float cursorY = bounds.centerY + bounds.halfHeight;

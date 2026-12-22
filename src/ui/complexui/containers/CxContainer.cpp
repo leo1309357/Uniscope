@@ -58,27 +58,35 @@ void CxContainer::layout(const LayoutContext& ctx, const LayoutRect& bounds) {
     measureConstraints_.clear();
     measureScratch_.reserve(children_.size());
     measureConstraints_.reserve(children_.size());
-    for (const std::unique_ptr<CxComponent>& child : children_) {
+    // Only non-null children are measured, so the layout stack's slots are
+    // indexed by position in the compact active list; keep the mapping back to
+    // the child index so bounds stay aligned with their child.
+    std::vector<std::size_t> activeChildren;
+    activeChildren.reserve(children_.size());
+    for (std::size_t i = 0; i < children_.size(); ++i) {
+        const std::unique_ptr<CxComponent>& child = children_[i];
         if (child != nullptr) {
             MeasureContext childMeasure{ctx.aspect, bounds.halfWidth * 2.0f, bounds.halfHeight * 2.0f, ctx.densityScale};
             measureScratch_.push_back(child->measure(childMeasure));
             measureConstraints_.push_back(child->constraints());
+            activeChildren.push_back(i);
         }
     }
 
     childBounds_.assign(children_.size(), LayoutRect{});
+    std::vector<LayoutRect> activeBounds(activeChildren.size());
     layoutStack(
         bounds,
         constraints(),
         measureScratch_.data(),
-        childBounds_.data(),
-        static_cast<int>(childBounds_.size()),
+        activeBounds.data(),
+        static_cast<int>(activeBounds.size()),
         measureConstraints_.data());
 
-    for (std::size_t i = 0; i < children_.size(); ++i) {
-        if (children_[i] != nullptr) {
-            children_[i]->layout(ctx, childBounds_[i]);
-        }
+    for (std::size_t slot = 0; slot < activeChildren.size(); ++slot) {
+        const std::size_t index = activeChildren[slot];
+        childBounds_[index] = activeBounds[slot];
+        children_[index]->layout(ctx, childBounds_[index]);
     }
 }
 

@@ -1,0 +1,9 @@
+{
+	"InstallScripts" : 
+	[
+		"C:/personal/Uniscope/build-audit2/cmake_install.cmake",
+		"C:/personal/Uniscope/build-audit2/glfw/cmake_install.cmake",
+		"C:/personal/Uniscope/build-audit2/glfw/src/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

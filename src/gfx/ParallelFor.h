@@ -77,8 +77,19 @@ void parallelFor(std::size_t count, Fn&& fn) {
 
     std::vector<std::thread> threads;
     threads.reserve(workers - 1);
-    for (std::size_t worker = 1; worker < workers; ++worker) {
-        threads.emplace_back(work);
+    try {
+        for (std::size_t worker = 1; worker < workers; ++worker) {
+            threads.emplace_back(work);
+        }
+    } catch (...) {
+        // A thread that failed to start must not leave earlier workers joinable:
+        // destroying a joinable std::thread calls std::terminate. Stop them,
+        // join, and let the caller see the thread-creation failure.
+        failed.store(true, std::memory_order_relaxed);
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+        throw;
     }
     work();
     for (std::thread& thread : threads) {

@@ -40,6 +40,9 @@ public:
     bool isActive() const;
     bool isWaitingForChoice() const;
     SessionState state() const;
+    // True when the last run stopped because the instruction budget was
+    // exceeded (a goto loop with no reachable pause) rather than reaching End.
+    bool instructionLimitHit() const { return instructionLimitHit_; }
 
     const std::string& dialogueId() const;
     const std::string& currentNodeId() const;
@@ -105,6 +108,7 @@ private:
     std::vector<FlagAssignment> pendingFlags_;
     std::vector<DialogueSignal> pendingSignals_;
     std::size_t stepIndex_ = 0;
+    bool instructionLimitHit_ = false;
 };
 
 } // namespace cdlg
