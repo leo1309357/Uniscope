@@ -244,6 +244,7 @@ struct RigProjectedShadow2D {
     float groundClipY = 0.0f;
     float unitScale = 1.0f;
     float flip = 1.0f;
+    float uprightPoseWeight = 0.0f;
 
     // Viewport displacement of the shadow per viewport unit of body height.
     // The caller builds this from the frame sun; because SunPath's length is
@@ -344,6 +345,9 @@ public:
         // the skeleton changes, which is the point - a body riding a swell is
         // a place the body is, not a pose it strikes. 0 is upright.
         float roll = 0.0f;
+        // Upright artwork can follow the bone's rotation relative to its
+        // bind direction. Use 0 to keep the usual screen-aligned rendering.
+        float uprightPoseWeight = 0.0f;
         float detailScale = 0.0f;
         float detailStrength = 0.0f;
         float shadowStrength = 0.0f;
@@ -358,7 +362,18 @@ public:
         // but the flag still has to skip the shadow-map read or the body samples
         // its own projected shade back onto itself.
         bool noTextureShadow = false;
+        CharacterEffects2D character{};
     };
+
+    struct Attachment {
+        int boneIndex;
+        std::function<void()> draw;
+    };
+
+    // Attachment coordinates follow the same reflection and whole-body roll
+    // as the skin. The returned angle is used with DrawParams::flip.
+    static Vec2 attachmentCenter(Vec2 local, const DrawParams& params);
+    static float attachmentAngle(float localAngle, const DrawParams& params);
 
     // Draws the posed skeleton. Returns the number of quads submitted.
     //
@@ -368,7 +383,8 @@ public:
         const Skeleton2D& posed,
         const RigSkin2D& skin,
         const Texture2D& texture,
-        const DrawParams& params);
+        const DrawParams& params,
+        const Attachment* attachment = nullptr);
 
     // Draws only the contact shadow, from the shadow texture.
     //

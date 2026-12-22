@@ -15,6 +15,26 @@ namespace uniscope::d2 {
 
 namespace {
 
+class FramebufferBindings {
+public:
+    FramebufferBindings() {
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_);
+    }
+
+    ~FramebufferBindings() {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_));
+    }
+
+    FramebufferBindings(const FramebufferBindings&) = delete;
+    FramebufferBindings& operator=(const FramebufferBindings&) = delete;
+
+private:
+    GLint draw_ = 0;
+    GLint read_ = 0;
+};
+
 GLenum glInternalFormat(RenderTargetFormat format) {
     switch (format) {
         case RenderTargetFormat::Rgba8: return GL_RGBA8;
@@ -46,7 +66,16 @@ bool RenderTarget::create(int width, int height, RenderTargetFormat format, int 
     // Clamp samples to a sane range; 0 or 1 means single-sampled.
     const int requestedSamples = std::max(0, samples);
     const bool useMultisample = requestedSamples > 1;
+    if (useMultisample) {
+        GLint maxSamples = 0;
+        glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
+        if (requestedSamples > maxSamples) {
+            return false;
+        }
+    }
 
+    const FramebufferBindings previous;
+    resourceContext_ = GlResourceContext{};
     glGenFramebuffers(1, &fbo_);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
 
@@ -66,16 +95,19 @@ bool RenderTarget::create(int width, int height, RenderTargetFormat format, int 
         glBindRenderbuffer(GL_RENDERBUFFER, multisampleRbo_);
         glRenderbufferStorageMultisample(GL_RENDERBUFFER, requestedSamples, glInternalFormat(format), width, height);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, multisampleRbo_);
-
-        // Separate resolve FBO that reads from the multisample RBO and blits to the texture.
-        glGenFramebuffers(1, &resolveFbo_);
     } else {
         // Single-sampled: the texture *is* the draw surface.
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture_, 0);
     }
 
-    const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (complete && useMultisample) {
+        // Attach and validate the resolve destination once, at allocation.
+        glGenFramebuffers(1, &resolveFbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, resolveFbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture_, 0);
+        complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    }
     glBindRenderbuffer(GL_RENDERBUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -92,22 +124,25 @@ bool RenderTarget::create(int width, int height, RenderTargetFormat format, int 
 }
 
 void RenderTarget::destroy() {
-    if (multisampleRbo_ != 0) {
-        glDeleteRenderbuffers(1, &multisampleRbo_);
-        multisampleRbo_ = 0;
+    if ((multisampleRbo_ != 0 || resolveFbo_ != 0 || colorTexture_ != 0 || fbo_ != 0)
+        && resourceContext_.canDelete()) {
+        if (multisampleRbo_ != 0) {
+            glDeleteRenderbuffers(1, &multisampleRbo_);
+        }
+        if (resolveFbo_ != 0) {
+            glDeleteFramebuffers(1, &resolveFbo_);
+        }
+        if (colorTexture_ != 0) {
+            glDeleteTextures(1, &colorTexture_);
+        }
+        if (fbo_ != 0) {
+            glDeleteFramebuffers(1, &fbo_);
+        }
     }
-    if (resolveFbo_ != 0) {
-        glDeleteFramebuffers(1, &resolveFbo_);
-        resolveFbo_ = 0;
-    }
-    if (colorTexture_ != 0) {
-        glDeleteTextures(1, &colorTexture_);
-        colorTexture_ = 0;
-    }
-    if (fbo_ != 0) {
-        glDeleteFramebuffers(1, &fbo_);
-        fbo_ = 0;
-    }
+    multisampleRbo_ = 0;
+    resolveFbo_ = 0;
+    colorTexture_ = 0;
+    fbo_ = 0;
     width_ = 0;
     height_ = 0;
     samples_ = 0;
@@ -115,7 +150,18 @@ void RenderTarget::destroy() {
 }
 
 void RenderTarget::bind() const {
+    if (!resourceContext_.matches()) {
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+    glViewport(0, 0, width_, height_);
+}
+
+void RenderTarget::bindForDrawing() const {
+    if (!resourceContext_.matches()) {
+        return;
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_);
     glViewport(0, 0, width_, height_);
 }
 
@@ -126,18 +172,22 @@ void RenderTarget::unbind(int screenWidth, int screenHeight) const {
 
 void RenderTarget::resolve() const {
     // No-op for single-sampled targets.
-    if (samples_ <= 1 || resolveFbo_ == 0 || multisampleRbo_ == 0) {
+    if (!valid() || samples_ <= 1 || resolveFbo_ == 0 || multisampleRbo_ == 0) {
         return;
     }
 
-    // Bind resolve FBO with the colour texture attached.
+    const FramebufferBindings previous;
+    // The destination texture was attached when the target was created.
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_);       // source: multisample RBO
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolveFbo_); // dest: colour texture
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture_, 0);
 
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     GlDrawBufferColorAttachment0();
 
+    const bool clipped = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+    if (clipped) {
+        glDisable(GL_SCISSOR_TEST);
+    }
     glBlitFramebuffer(
         0, 0, width_, height_,
         0, 0, width_, height_,
@@ -145,10 +195,9 @@ void RenderTarget::resolve() const {
         GL_NEAREST // Resolve uses nearest; the texture's own filter handles magnification.
     );
 
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glReadBuffer(GL_BACK);
-    GlDrawBufferBack();
+    if (clipped) {
+        glEnable(GL_SCISSOR_TEST);
+    }
 }
 
 } // namespace uniscope::d2

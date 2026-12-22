@@ -23,6 +23,8 @@ struct PlatformInit {
     char** argv = nullptr;
     std::string appName = "App";      //日志 tag / 用户数据目录
     std::string organization = "Org"; // macOS/Linux 目录约定
+    std::string dataPackage;          // Optional read-only data folder name.
+    std::string assetNamespace;       // Optional read-only resource folder name.
 };
 
 struct GfxCapabilities {

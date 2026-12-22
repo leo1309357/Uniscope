@@ -46,7 +46,8 @@ RigQuadPlacement2D rigQuadPlacement(
     float originClipX,
     float originClipY,
     float unitScale,
-    float flip) {
+    float flip,
+    float uprightPoseWeight) {
     RigQuadPlacement2D quad;
     if (slot.boneIndex < 0
         || slot.boneIndex >= static_cast<int>(posed.boneCount())) {
@@ -66,6 +67,16 @@ RigQuadPlacement2D rigQuadPlacement(
 
     rigDrawDirection(
         transform, slot.upright, flip, quad.cosAngle, quad.sinAngle);
+    if (slot.upright && uprightPoseWeight > 0.0f) {
+        float bindAngle = 0.0f;
+        for (int joint = slot.boneIndex; joint >= 0; joint = posed.bone(joint).parent) {
+            bindAngle += posed.bindPose(joint).rotation;
+        }
+        constexpr float kTwoPi = 6.28318530718f;
+        const float angle = flip * uprightPoseWeight * std::remainder(transform.rotation - bindAngle, kTwoPi);
+        quad.cosAngle = std::cos(angle);
+        quad.sinAngle = std::sin(angle);
+    }
     quad.mirrorX = rigMirrorFactor(slot.upright, flip);
 
     const bool useThickness = slot.lengthScale <= 0.0f && slot.thickness > 0.0f;
@@ -176,7 +187,8 @@ RigContactAnchor2D rigContactAnchor(
             params.originClipX,
             params.originClipY,
             params.unitScale,
-            params.flip);
+            params.flip,
+            params.uprightPoseWeight);
         if (!quad.valid) {
             continue;
         }
@@ -374,7 +386,8 @@ void appendProjectedShadowPolygons(
             params.originClipX,
             params.originClipY,
             params.unitScale,
-            params.flip);
+            params.flip,
+            params.uprightPoseWeight);
         if (!quad.valid) {
             continue;
         }
@@ -500,12 +513,26 @@ int RigRenderer2D::drawShadow(
     return 1;
 }
 
+Vec2 RigRenderer2D::attachmentCenter(Vec2 local, const DrawParams& params) {
+    const float x = local.x * params.unitScale * params.flip;
+    const float y = local.y * params.unitScale;
+    const float cosine = std::cos(params.roll);
+    const float sine = std::sin(params.roll);
+    return {params.originClipX + x * cosine - y * sine,
+            params.originClipY + x * sine + y * cosine};
+}
+
+float RigRenderer2D::attachmentAngle(float localAngle, const DrawParams& params) {
+    return localAngle + params.roll * params.flip;
+}
+
 int RigRenderer2D::draw(
     Renderer2D& renderer,
     const Skeleton2D& posed,
     const RigSkin2D& skin,
     const Texture2D& texture,
-    const DrawParams& params) {
+    const DrawParams& params,
+    const Attachment* attachment) {
     if (!skin.valid() || !texture.valid() || posed.boneCount() == 0) {
         return 0;
     }
@@ -527,9 +554,14 @@ int RigRenderer2D::draw(
             continue;
         }
         const RigQuadPlacement2D quad = rigQuadPlacement(
-            posed, slot, params.originClipX, params.originClipY, unitScale, params.flip);
+            posed, slot, params.originClipX, params.originClipY, unitScale, params.flip,
+            params.uprightPoseWeight);
         if (!quad.valid) {
             continue;
+        }
+        if (attachment != nullptr && slot.boneIndex == attachment->boneIndex) {
+            attachment->draw();
+            attachment = nullptr;
         }
         // Upright quads stay axis-aligned; left-facing mirrors them by flipping
         // U, never by rotating (which would stand the head upside down).
@@ -539,6 +571,7 @@ int RigRenderer2D::draw(
         material.kind = slot.material;
         material.wetness = slot.wetness;
         material.emissive = slot.emissive;
+        material.character = params.character;
         material.detail.scale = params.detailScale;
         material.detail.strength = params.detailStrength;
         // A stable per-slot offset keeps cloth weave from aligning across limbs.
@@ -564,8 +597,8 @@ int RigRenderer2D::draw(
                     : quad.centerY,
                 quad.halfWidth,
                 quad.halfHeight,
-                rolling ? quad.cosAngle * rollCos - quad.sinAngle * rollSin : quad.cosAngle,
-                rolling ? quad.sinAngle * rollCos + quad.cosAngle * rollSin : quad.sinAngle,
+                quad.cosAngle * rollCos - quad.sinAngle * rollSin * quad.mirrorX,
+                quad.sinAngle * rollCos + quad.cosAngle * rollSin * quad.mirrorX,
                 texture,
                 uv,
                 slot.red * params.tintR,

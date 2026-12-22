@@ -8,6 +8,7 @@
 #ifndef UNISCOPE_D2_SCENE_OBJECT2D_H
 #define UNISCOPE_D2_SCENE_OBJECT2D_H
 
+#include <atomic>
 #include <cstdint>
 
 namespace uniscope::d2 {
@@ -90,8 +91,8 @@ protected:
 
 private:
     static std::uint32_t nextId() {
-        static std::uint32_t counter = 1;
-        return counter++;
+        static std::atomic<std::uint32_t> counter{1};
+        return counter.fetch_add(1, std::memory_order_relaxed);
     }
     std::uint32_t id_ = nextId();
 };

@@ -18,6 +18,8 @@
 #include "uniscope/d2/DeviceConfig.h"
 #include "uniscope/d2/LightSource2D.h"
 #include "uniscope/d2/Material2D.h"
+#include "uniscope/d2/Object.h"
+#include "uniscope/d2/physics/PhysicalObject.h"
 #include "uniscope/d2/RenderPass.h"
 #include "uniscope/d2/RenderTarget.h"
 #include "uniscope/d2/SceneObject2D.h"

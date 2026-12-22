@@ -121,42 +121,32 @@ void AnimationClip2D::sample(
         }
 
         const BoneKeyframe2D& first = keyframes_[index];
-        if (time <= first.time) {
-            outX[static_cast<std::size_t>(boneIndex)] = first.x;
-            outY[static_cast<std::size_t>(boneIndex)] = first.y;
-            outRotation[static_cast<std::size_t>(boneIndex)] = first.rotation;
-            outScaleX[static_cast<std::size_t>(boneIndex)] = first.scaleX;
-            outScaleY[static_cast<std::size_t>(boneIndex)] = first.scaleY;
+        const bool cyclic = looping_ && duration_ > 0.0f && end - index > 1;
+        const BoneKeyframe2D& last = keyframes_[end - 1];
+        const std::size_t slot = static_cast<std::size_t>(boneIndex);
+        if (!cyclic && (time <= first.time || time >= last.time)) {
+            const BoneKeyframe2D& key = time <= first.time ? first : last;
+            outX[slot] = key.x;
+            outY[slot] = key.y;
+            outRotation[slot] = key.rotation;
+            outScaleX[slot] = key.scaleX;
+            outScaleY[slot] = key.scaleY;
             index = end;
             continue;
-        }
-
-        const BoneKeyframe2D& last = keyframes_[end - 1];
-        if (time >= last.time) {
-            // Past the final key the clip either holds or wraps back to the
-            // first key so a cyclic walk loop does not pop.
-            if (!looping_ || end - index < 2) {
-                outX[static_cast<std::size_t>(boneIndex)] = last.x;
-                outY[static_cast<std::size_t>(boneIndex)] = last.y;
-                outRotation[static_cast<std::size_t>(boneIndex)] = last.rotation;
-                outScaleX[static_cast<std::size_t>(boneIndex)] = last.scaleX;
-                outScaleY[static_cast<std::size_t>(boneIndex)] = last.scaleY;
-                index = end;
-                continue;
-            }
         }
 
         std::size_t next = index;
         while (next + 1 < end && keyframes_[next + 1].time <= time) {
             ++next;
         }
-        const BoneKeyframe2D& a = keyframes_[next];
-        const BoneKeyframe2D& b = keyframes_[next + 1 < end ? next + 1 : index];
-        const float span = b.time - a.time;
-        const float raw = span > 0.0001f ? (time - a.time) / span : 0.0f;
+        const bool acrossSeam = cyclic && (time < first.time || time >= last.time);
+        const BoneKeyframe2D& a = acrossSeam ? last : keyframes_[next];
+        const BoneKeyframe2D& b = acrossSeam ? first : keyframes_[next + 1];
+        const float span = b.time - a.time + (acrossSeam ? duration_ : 0.0f);
+        const float sampleTime = acrossSeam && time < first.time ? time + duration_ : time;
+        const float raw = span > 0.0001f ? (sampleTime - a.time) / span : 0.0f;
         const float t = ease(std::clamp(raw, 0.0f, 1.0f), a.curve);
 
-        const std::size_t slot = static_cast<std::size_t>(boneIndex);
         outX[slot] = a.x + (b.x - a.x) * t;
         outY[slot] = a.y + (b.y - a.y) * t;
         outRotation[slot] = a.rotation + shortestAngleDelta(a.rotation, b.rotation) * t;

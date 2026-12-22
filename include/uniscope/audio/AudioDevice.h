@@ -127,6 +127,9 @@ public:
     virtual void playMusic(const std::string& path, bool loop) = 0;
     virtual void stopMusic() = 0;
 
+    // Independent looping ambience. Backends without a second channel may ignore it.
+    virtual void setAmbientLoop(const std::string&, float) {}
+
     // Per-frame service for streaming and position reporting.
     virtual void update() = 0;
 

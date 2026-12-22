@@ -185,21 +185,23 @@ ShaderProgram::ShaderProgram(const std::string& vertexPath, const std::string& f
 }
 
 ShaderProgram::~ShaderProgram() {
-    if (id_ != 0) {
+    if (id_ != 0 && resourceContext_.canDelete()) {
         glDeleteProgram(id_);
     }
 }
 
 ShaderProgram::ShaderProgram(ShaderProgram&& other) noexcept
-    : id_(std::exchange(other.id_, 0)),
+    : resourceContext_(other.resourceContext_),
+      id_(std::exchange(other.id_, 0)),
       uniforms_(std::move(other.uniforms_)) {}
 
 ShaderProgram& ShaderProgram::operator=(ShaderProgram&& other) noexcept {
     if (this != &other) {
-        if (id_ != 0) {
+        if (id_ != 0 && resourceContext_.canDelete()) {
             glDeleteProgram(id_);
         }
 
+        resourceContext_ = other.resourceContext_;
         id_ = std::exchange(other.id_, 0);
         uniforms_ = std::move(other.uniforms_);
     }

@@ -22,6 +22,7 @@ void main() {
 
     color *= mix(1.0, mix(0.92, 1.08, topLight), quality);
     color = mix(color, color * 0.72, bevel * 0.30 * quality);
-    color += vec3(grain * 0.010 * quality);
+    float grainWeight = smoothstep(0.0, 0.03, max(color.r, max(color.g, color.b)));
+    color += vec3(grain * 0.010 * quality * grainWeight);
     FragColor = vec4(toneMap(color, 0.88, 1.42, 0.92), u_alpha);
 }

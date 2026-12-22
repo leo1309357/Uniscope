@@ -33,6 +33,9 @@ public:
     // lands after the wrap.
     void updateWrapped(float previousTime, float currentTime, float duration,
                        bool looping);
+    // Visits crossed events without invoking the stored actions.
+    void visitWrapped(float previousTime, float currentTime, float duration, bool looping,
+                      const std::function<void(const TimelineEvent2D&)>& visit) const;
 
 private:
     std::vector<TimelineEvent2D> events_;

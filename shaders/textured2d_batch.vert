@@ -18,6 +18,12 @@ layout (location = 11) in float aBuildingArrayLayer;
 // Ground transition overlay: mode, cross-boundary axis / base side mask,
 // low-frequency weight perturbation, and world-tile tangent origin.
 layout (location = 12) in vec4 aTransition;
+// Step (height) edges: 4 bits per side, North/East/South/West low to high.
+// 0 = none, 1..4 = sunlit lip 1..4 px, 5..9 = shadow lip 1..5 px.
+layout (location = 13) in float aHeightEdges;
+// Settled snow on this surface, 0..1. Its own slot because the packed flag
+// float beside it is exactly full.
+layout (location = 14) in float aSnow;
 
 out vec2 vTexCoord;
 out vec4 vColor;
@@ -33,6 +39,8 @@ out float vMaterialFlags;
 out float vOccluded;
 out float vBuildingArrayLayer;
 out vec4 vTransition;
+out float vHeightEdges;
+out float vSnow;
 
 void main() {
     gl_Position = vec4(aPos, 1.0);
@@ -60,4 +68,6 @@ void main() {
     vOccluded = aOccluded;
     vBuildingArrayLayer = aBuildingArrayLayer;
     vTransition = aTransition;
+    vHeightEdges = aHeightEdges;
+    vSnow = aSnow;
 }

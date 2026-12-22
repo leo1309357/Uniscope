@@ -1,20 +1,31 @@
 #version 330 core
 in vec2 vTexCoord;
 in vec4 vColor;
-in vec2 vScreen;
+flat in float vSdfSmoothing;
+flat in int vAtlasSlot;
 out vec4 FragColor;
 
 #include "lib/common.glsl"
 
-uniform sampler2D u_texture;
+uniform sampler2D u_textures[4];
 uniform float u_sdfEdge;
-uniform float u_sdfSmoothing;
 uniform float u_time;
 uniform float u_effect_quality;
 
 void main() {
-    float distance = texture(u_texture, vTexCoord).r;
-    float smoothing = u_sdfSmoothing;
+    vec2 dx = dFdx(vTexCoord);
+    vec2 dy = dFdy(vTexCoord);
+    float distance;
+    if (vAtlasSlot == 0) {
+        distance = textureGrad(u_textures[0], vTexCoord, dx, dy).r;
+    } else if (vAtlasSlot == 1) {
+        distance = textureGrad(u_textures[1], vTexCoord, dx, dy).r;
+    } else if (vAtlasSlot == 2) {
+        distance = textureGrad(u_textures[2], vTexCoord, dx, dy).r;
+    } else {
+        distance = textureGrad(u_textures[3], vTexCoord, dx, dy).r;
+    }
+    float smoothing = vSdfSmoothing;
     float alpha = smoothstep(u_sdfEdge - smoothing, u_sdfEdge + smoothing, distance);
     float quality = clamp(u_effect_quality, 0.0, 1.0);
     float glow = smoothstep(u_sdfEdge - smoothing * 4.5, u_sdfEdge + smoothing * 2.0, distance);

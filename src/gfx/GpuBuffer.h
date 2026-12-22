@@ -9,6 +9,7 @@
 #define UNISCOPE_D2_GFX_GPU_BUFFER_H
 
 #include "GlCompat.h"
+#include "uniscope/d2/GlResourceContext.h"
 
 #include <utility>
 
@@ -21,7 +22,7 @@ public:
     }
 
     ~VertexArray() {
-        if (id_ != 0) {
+        if (id_ != 0 && resourceContext_.canDelete()) {
             glDeleteVertexArrays(1, &id_);
         }
     }
@@ -30,23 +31,25 @@ public:
     VertexArray& operator=(const VertexArray&) = delete;
 
     VertexArray(VertexArray&& other) noexcept
-        : id_(std::exchange(other.id_, 0)) {}
+        : resourceContext_(other.resourceContext_), id_(std::exchange(other.id_, 0)) {}
 
     VertexArray& operator=(VertexArray&& other) noexcept {
         if (this != &other) {
-            if (id_ != 0) {
+            if (id_ != 0 && resourceContext_.canDelete()) {
                 glDeleteVertexArrays(1, &id_);
             }
+            resourceContext_ = other.resourceContext_;
             id_ = std::exchange(other.id_, 0);
         }
         return *this;
     }
 
     GLuint id() const {
-        return id_;
+        return resourceContext_.matches() ? id_ : 0;
     }
 
 private:
+    GlResourceContext resourceContext_;
     GLuint id_ = 0;
 };
 
@@ -57,7 +60,7 @@ public:
     }
 
     ~VertexBuffer() {
-        if (id_ != 0) {
+        if (id_ != 0 && resourceContext_.canDelete()) {
             glDeleteBuffers(1, &id_);
         }
     }
@@ -66,23 +69,25 @@ public:
     VertexBuffer& operator=(const VertexBuffer&) = delete;
 
     VertexBuffer(VertexBuffer&& other) noexcept
-        : id_(std::exchange(other.id_, 0)) {}
+        : resourceContext_(other.resourceContext_), id_(std::exchange(other.id_, 0)) {}
 
     VertexBuffer& operator=(VertexBuffer&& other) noexcept {
         if (this != &other) {
-            if (id_ != 0) {
+            if (id_ != 0 && resourceContext_.canDelete()) {
                 glDeleteBuffers(1, &id_);
             }
+            resourceContext_ = other.resourceContext_;
             id_ = std::exchange(other.id_, 0);
         }
         return *this;
     }
 
     GLuint id() const {
-        return id_;
+        return resourceContext_.matches() ? id_ : 0;
     }
 
 private:
+    GlResourceContext resourceContext_;
     GLuint id_ = 0;
 };
 

@@ -50,6 +50,7 @@ public:
     const std::string& name() const { return name_; }
 
     float duration() const { return duration_; }
+    const std::vector<BoneKeyframe2D>& keyframes() const { return keyframes_; }
 
     // Samples every animated channel at `time` and writes the results into
     // `outValues`, which is indexed by bone index and pre-sized to the target

@@ -1,5 +1,5 @@
 #version 330 core
-in vec2 vTexCoord;
+in vec2 vUv;
 
 out vec4 FragColor;
 
@@ -12,10 +12,6 @@ uniform vec2 u_direction;
 uniform float u_shadowResolutionScale;
 
 void main() {
-    // upscale.vert flips the v coordinate for image textures; the shadow map
-    // is rendered in OpenGL screen space, so flip it back before sampling.
-    vec2 uv = vec2(vTexCoord.x, 1.0 - vTexCoord.y);
-
     // Gaussian sigma in texels, scaled so a half-res shadow map gets the same
     // world-space blur radius as a full-res one. At scale=0.5 we double sigma.
     float invScale = 1.0 / max(u_shadowResolutionScale, 0.25);
@@ -36,11 +32,11 @@ void main() {
         weights[i] /= sum;
     }
 
-    vec3 result = texture(u_texture, uv).rgb * weights[0];
+    vec3 result = texture(u_texture, vUv).rgb * weights[0];
     for (int i = 1; i < 5; ++i) {
         vec2 offset = u_texel * u_direction * float(i);
-        result += texture(u_texture, uv + offset).rgb * weights[i];
-        result += texture(u_texture, uv - offset).rgb * weights[i];
+        result += texture(u_texture, vUv + offset).rgb * weights[i];
+        result += texture(u_texture, vUv - offset).rgb * weights[i];
     }
     FragColor = vec4(result, 1.0);
 }

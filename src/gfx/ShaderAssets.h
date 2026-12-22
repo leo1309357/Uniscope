@@ -47,7 +47,7 @@ inline ShaderAssetPaths shaderAssetPaths(ShaderId id) {
         // differs so it can write shadow coverage instead of lit colour.
         return {"shaders/textured2d_batch.vert", "shaders/shadowmap.frag"};
     case ShaderId::ShadowBlur:
-        return {"shaders/upscale.vert", "shaders/shadow_blur.frag"};
+        return {"shaders/menu_background.vert", "shaders/shadow_blur.frag"};
     case ShaderId::ShadowPolygon:
         return {"shaders/shadow_polygon.vert", "shaders/shadow_polygon.frag"};
     }

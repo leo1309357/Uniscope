@@ -162,14 +162,15 @@ void downsampleBlock(
 } // namespace
 
 Texture2D::~Texture2D() {
-    if (textureId_ != 0) {
+    if (textureId_ != 0 && resourceContext_.canDelete()) {
         glDeleteTextures(1, &textureId_);
         textureId_ = 0;
     }
 }
 
 Texture2D::Texture2D(Texture2D&& other) noexcept
-    : textureId_(other.textureId_),
+    : resourceContext_(other.resourceContext_),
+      textureId_(other.textureId_),
       width_(other.width_),
       height_(other.height_),
       hasMipmaps_(other.hasMipmaps_) {
@@ -181,10 +182,11 @@ Texture2D::Texture2D(Texture2D&& other) noexcept
 
 Texture2D& Texture2D::operator=(Texture2D&& other) noexcept {
     if (this != &other) {
-        if (textureId_ != 0) {
+        if (textureId_ != 0 && resourceContext_.canDelete()) {
             glDeleteTextures(1, &textureId_);
         }
 
+        resourceContext_ = other.resourceContext_;
         textureId_ = other.textureId_;
         width_ = other.width_;
         height_ = other.height_;
@@ -205,7 +207,7 @@ float Texture2D::aspect() const {
 }
 
 void Texture2D::applyFilter(uniscope::d2::TextureQuality quality) const {
-    applyTextureFilter(textureId_, quality, hasMipmaps_);
+    applyTextureFilter(id(), quality, hasMipmaps_);
 }
 
 void Texture2D::updateRegion(
@@ -215,7 +217,7 @@ void Texture2D::updateRegion(
     int y,
     int width,
     int height) const {
-    if (textureId_ == 0 || imageWidth <= 0 || width <= 0 || height <= 0 || x < 0 || y < 0) {
+    if (!valid() || imageWidth <= 0 || width <= 0 || height <= 0 || x < 0 || y < 0) {
         return;
     }
     const std::size_t imageHeight =
@@ -250,7 +252,7 @@ void Texture2D::refreshCellMipmaps(
     int imageWidth,
     int cellsPerRow,
     int cellIndex) const {
-    if (textureId_ == 0 || !hasMipmaps_ || cellsPerRow <= 0 || imageWidth <= 0 || cellIndex < 0
+    if (!valid() || !hasMipmaps_ || cellsPerRow <= 0 || imageWidth <= 0 || cellIndex < 0
         || cellIndex >= cellsPerRow * cellsPerRow) {
         return;
     }
@@ -468,7 +470,11 @@ Texture2D Texture2D::loadCellPreservingFromPixels(
     int cellsPerRow,
     uniscope::d2::TextureQuality quality,
     int cellsPerColumn,
-    int channels) {
+    int channels,
+    std::vector<unsigned char>* cellMipPixels) {
+    if (cellMipPixels != nullptr) {
+        cellMipPixels->clear();
+    }
     const int cellsTall = cellsPerColumn > 0 ? cellsPerColumn : cellsPerRow;
     if (!pixelsUsable(pixels, width, height, channels) || cellsPerRow <= 0
         || cellsTall <= 0 || width % cellsPerRow != 0 || height % cellsTall != 0) {
@@ -505,6 +511,15 @@ Texture2D Texture2D::loadCellPreservingFromPixels(
     int levelIndex = 0;
     int cellWidth = width / cellsPerRow;
     int cellHeight = height / cellsTall;
+    const bool keepCellMip = cellMipPixels != nullptr && channels == 4
+        && width == height && (width & (width - 1)) == 0
+        && cellsPerRow == cellsTall;
+    const auto retainCellMip = [&] {
+        if (keepCellMip && levelWidth == cellsPerRow && levelHeight == cellsTall) {
+            cellMipPixels->assign(levelData, levelData + static_cast<std::size_t>(levelWidth) * levelHeight * 4);
+        }
+    };
+    retainCellMip();
 
     while (levelWidth > 1 || levelHeight > 1) {
         ++levelIndex;
@@ -578,6 +593,7 @@ Texture2D Texture2D::loadCellPreservingFromPixels(
             next.data());
         level.swap(next);
         levelData = level.data();
+        retainCellMip();
     }
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levelIndex);
@@ -587,6 +603,68 @@ Texture2D Texture2D::loadCellPreservingFromPixels(
     texture.width_ = width;
     texture.height_ = height;
     return texture;
+}
+
+bool Texture2D::updateAtlasCells(int grid, const std::vector<int>& cells,
+    std::vector<unsigned char>& cellMipPixels,
+    const std::function<void(int, unsigned char*)>& writeCell) const {
+    if (!valid() || !hasMipmaps_ || grid <= 0 || width_ <= 0 || width_ != height_
+        || (width_ & (width_ - 1)) != 0 || width_ % grid != 0
+        || cellMipPixels.size() != static_cast<std::size_t>(grid) * grid * 4) {
+        return false;
+    }
+    const auto cellCount = static_cast<std::size_t>(grid) * grid;
+    if (std::any_of(cells.begin(), cells.end(), [cellCount](int cell) {
+        return cell < 0 || static_cast<std::size_t>(cell) >= cellCount;
+    })) {
+        return false;
+    }
+    if (cells.empty()) {
+        return true;
+    }
+
+    const int cellSize = width_ / grid;
+    std::vector<unsigned char> cellPixels(static_cast<std::size_t>(cellSize) * cellSize * 4);
+    std::vector<unsigned char> level;
+    std::vector<unsigned char> next;
+    int terminalLevel = 0;
+    glBindTexture(GL_TEXTURE_2D, textureId_);
+    const UnpackAlignmentScope alignment;
+    for (const int cell : cells) {
+        const int cellX = cell % grid;
+        const int cellY = cell / grid;
+        writeCell(cell, cellPixels.data());
+        const unsigned char* levelData = cellPixels.data();
+        glTexSubImage2D(GL_TEXTURE_2D, 0, cellX * cellSize, cellY * cellSize,
+            cellSize, cellSize, GL_RGBA, GL_UNSIGNED_BYTE, levelData);
+        int levelIndex = 0;
+        for (int side = cellSize; side > 1; side /= 2) {
+            const int half = side / 2;
+            next.resize(static_cast<std::size_t>(half) * half * 4);
+            downsampleBlock(levelData, side, side, side, next.data(), half, half, half, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, ++levelIndex, cellX * half, cellY * half,
+                half, half, GL_RGBA, GL_UNSIGNED_BYTE, next.data());
+            level.swap(next);
+            levelData = level.data();
+        }
+        terminalLevel = levelIndex;
+        std::copy_n(levelData, 4, cellMipPixels.data() + static_cast<std::size_t>(cell) * 4);
+    }
+
+    // Each cell is a single texel at terminalLevel. The remaining levels
+    // mix cells just as the full upload does, without reducing the base atlas.
+    const unsigned char* levelData = cellMipPixels.data();
+    for (int side = grid; side > 1; side /= 2) {
+        const int half = side / 2;
+        next.resize(static_cast<std::size_t>(half) * half * 4);
+        downsampleBlock(levelData, side, side, side, next.data(), half, half, half, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, ++terminalLevel, 0, 0, half, half,
+            GL_RGBA, GL_UNSIGNED_BYTE, next.data());
+        level.swap(next);
+        levelData = level.data();
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return true;
 }
 
 Texture2D Texture2D::loadFromFile(const std::string& path, uniscope::d2::TextureQuality quality, bool flipVertical) {

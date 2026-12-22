@@ -25,7 +25,7 @@ enum class MaterialPreset2D {
 // Values are packed into the vertex material-params attribute so the shader
 // can branch on an explicit kind instead of magic numeric ranges.
 enum class MaterialKind2D : int {
-    Unlit = 0,      // no material response: UI, player, plain sprites
+    Unlit = 0,      // no material response: UI, plain sprites
     Water = 1,      // animated surface + depth-edge blending
     Organic = 2,    // grass/foliage: subtle hue variation
     Mineral = 3,    // rock/blocks: matte roughness
@@ -40,6 +40,21 @@ enum class MaterialKind2D : int {
     // its own measure. Without a mask bound it renders as a flat lit surface,
     // so it is safe for a caller that has none.
     BuildingSurface = 8,
+    CharacterMatte = 9,
+    CharacterFabric = 10,
+    CharacterMetal = 11,
+};
+
+constexpr bool isCharacterMaterial(MaterialKind2D kind) {
+    return kind == MaterialKind2D::CharacterMatte
+        || kind == MaterialKind2D::CharacterFabric
+        || kind == MaterialKind2D::CharacterMetal;
+}
+
+struct CharacterEffects2D {
+    float wetness = 0.0f;      // 0..1, combined with the surface's own wetness
+    float occlusion = 0.0f;    // 0..1, shade from external casters at the figure
+    float impactFlash = 0.0f;  // 0..1, flash before scene fog and tone mapping
 };
 
 // Per-sprite shading overrides, packed into a small int flag field.

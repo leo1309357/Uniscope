@@ -8,41 +8,18 @@
 #ifndef UNISCOPE_D2_GFX_FONT_REGISTRY_H
 #define UNISCOPE_D2_GFX_FONT_REGISTRY_H
 
+#include "uniscope/d2/FontTypes.h"
+
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace uniscope::d2 {
 
-// Which writing system a face is drawn for. It is NOT the language of the
-// label: English UI running in a Chinese session still draws its punctuation,
-// digits and Latin words with the Chinese face, because that face carries a
-// Latin set designed next to the Han glyphs and mixing two families inside one
-// sentence reads worse than either alone.
-enum class FontScript {
-    Latin = 0,
-    Chinese,
-    Japanese,
-    Count,
-};
-
-// What the text is FOR. A role is a slot in the typographic hierarchy, not a
-// weight: the registry decides which weight fills it.
-enum class FontRole {
-    Body = 0,
-    Emphasis,
-    Display,
-    Mono,
-    // Registered and loadable, but no role claims it yet. Kept so an extra
-    // weight or italic is one manifest row away from being usable.
-    Spare,
-    Count,
-};
-
 // One font file the game may bake.
 //
 // `path` is repo-relative ("fonts/en_US/.../AlegreyaSans-Regular-13.ttf" or
-// "resources/assets/eraphanis/fonts/..."), so the manifest moves with the
+// "resources/assets/@asset_namespace@/fonts/..."), so the manifest moves with the
 // asset tree instead of hard-coding an absolute location.
 struct FontFace {
     std::string id;

@@ -44,6 +44,14 @@ float Device::framebufferAspect() const {
     return surface_ != nullptr ? surface_->framebufferAspect() : 1.0f;
 }
 
+int Device::framebufferWidth() const {
+    return surface_ != nullptr ? surface_->framebufferWidth() : 0;
+}
+
+int Device::framebufferHeight() const {
+    return surface_ != nullptr ? surface_->framebufferHeight() : 0;
+}
+
 bool Device::shouldClose() const {
     return surface_ == nullptr || surface_->shouldClose();
 }

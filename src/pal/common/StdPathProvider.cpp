@@ -284,12 +284,14 @@ void StdPathProvider::initialize() const {
     }
 #else
     std::error_code error;
-    const std::filesystem::path resourcesRoot = discoverResourcesRoot(identity_.appName);
+    const std::filesystem::path resourcesRoot = discoverResourcesRoot(
+        identity_.assetNamespace.empty() ? identity_.appName : identity_.assetNamespace);
     paths_.resourceDir = resourcesRoot.empty()
         ? (exeDir.empty() ? std::string(kResourcesRoot) : (exeDir / kResourcesRoot).u8string())
         : resourcesRoot.u8string();
 
-    const std::filesystem::path dataRoot = discoverDataRoot(identity_.appName);
+    const std::filesystem::path dataRoot = discoverDataRoot(
+        identity_.dataPackage.empty() ? identity_.appName : identity_.dataPackage);
     if (!dataRoot.empty()) {
         paths_.dataDir = dataRoot.u8string();
     } else {
@@ -373,6 +375,23 @@ void StdPathProvider::initialize() const {
         std::vector<std::filesystem::path> sources{perUserRoot.parent_path() / kLegacyFolder};
         sources.push_back(perUserRoot);
         adoptInto(root, sources);
+
+        // The adoption COPIES. The folders it copied out of keep a copy of
+        // every echo, so they are recorded: a delete has to take those copies
+        // with it, or the echo stays on disk in the folder the player is
+        // looking at and the delete looks like it did nothing at all.
+        //
+        // Only when the adoption really happened (its marker is there): a
+        // folder that was never consumed is somebody else's live archive,
+        // and this game does not delete other people's saves.
+        std::error_code markerError;
+        if (std::filesystem::exists(root / kAdoptMarker, markerError) && !markerError) {
+            for (const std::filesystem::path& source : sources) {
+                if (!source.empty()) {
+                    paths_.adoptedSourceDirs.push_back(source.u8string());
+                }
+            }
+        }
     }
 #endif
 

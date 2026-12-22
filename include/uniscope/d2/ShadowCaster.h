@@ -8,6 +8,8 @@
 #ifndef UNISCOPE_D2_SHADOW_CASTER_H
 #define UNISCOPE_D2_SHADOW_CASTER_H
 
+#include "uniscope/d2/Geometry.h"
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -42,11 +44,6 @@ inline float shadowAlphaAlongFall(float along, float reach) {
     const float ramp = 1.0f - std::clamp(t, 0.0f, 1.0f);
     return kShadowFadeFloor + (1.0f - kShadowFadeFloor) * ramp;
 }
-
-struct Vec2 {
-    float x = 0.0f;
-    float y = 0.0f;
-};
 
 // One extruded shadow vertex. `alpha` is the per-vertex diagonal weight: 1 at
 // the caster's contact line, fading to kShadowFadeFloor at the throw's far tip.

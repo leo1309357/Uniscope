@@ -33,6 +33,12 @@ public:
     const Context2D& context() const;
 
     float framebufferAspect() const;
+    // The framebuffer's size in pixels: the window's on the desktop, the
+    // surface's on Android, and 0 when the surface is not valid. Only a layout
+    // that has to know about pixels needs it; the rest of the API works in
+    // aspect-corrected units.
+    int framebufferWidth() const;
+    int framebufferHeight() const;
     bool shouldClose() const;
 
     void beginFrame();

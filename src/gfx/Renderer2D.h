@@ -17,12 +17,15 @@
 #include "UvRect.h"
 
 #include "uniscope/d2/Material2D.h"
+#include "uniscope/d2/RenderMetrics.h"
 #include "uniscope/d2/RenderTarget.h"
 #include "uniscope/d2/ShadowCaster.h"
+#include "uniscope/d2/TextTypes.h"
 
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,15 +64,12 @@ struct EdgeStyleTable {
     float tintStrength = 0.55f;
 };
 
-enum class TextAlign {
-    Left,
-    Center,
-    Right
-};
+struct SceneTemperatureEffects {
+    float cold = 0.0f;
+    float heat = 0.0f;
+    float seconds = 0.0f;
 
-struct TextMetrics {
-    float width = 0.0f;
-    float height = 0.0f;
+    bool active() const { return cold > 0.0f || heat > 0.0f; }
 };
 
 // Per-sprite material parameters forwarded to textured2d_batch.frag.
@@ -116,6 +116,31 @@ struct MaterialParams2D {
     // texture-shadow copy. The shader still sees CastShadow and will not sample
     // the screen-space shadow map for this sprite, preventing self-shadowing.
     bool noTextureShadow = false;
+    // Step (height) edges of the surface this quad draws, 4 bits per side,
+    // North/East/South/West low to high: 0 = none, 1..4 = sunlit lip 1..4 px,
+    // 5..9 = shadow lip 1..5 px. The shader draws them inside the quad, so a
+    // height step costs no extra sprite - which is the whole point: the terrain
+    // used to emit one extra quad per side of every step (about 1.8x the ground
+    // quads) to fake the same lip with a tinted copy of the tile.
+    //
+    // A separate field rather than more bits in `edgeMask`: that mask is full
+    // (4 sides x 2 bits for the material category, 4 corners x 2 bits for the
+    // rounded shape), and so is the 24-bit float it rides in. Step edges need
+    // 4 bits per side (4 widths x lit/shadow), so they get their own attribute.
+    std::uint16_t heightEdges = 0;
+    // Settled snow on this surface, 0..1.
+    //
+    // This is a property of the SURFACE, not of the season: the caller sets it
+    // on the ground quads that can hold snow and leaves it at 0 on walls,
+    // props, water and everything that is not open ground. The shader then
+    // decides WHERE the snow lies, from a world-anchored noise field, so the
+    // edge of the snow is a line in the world rather than a tile edge.
+    //
+    // Its own attribute rather than another bit in the packed float: that
+    // float is full (flags 3 + cornerStyle 5 + edgeMask 16 = 24 bits, which is
+    // all a float holds exactly), and snow needs a quantity rather than a bit.
+    float snow = 0.0f;
+    CharacterEffects2D character{};
 };
 
 class Renderer2D {
@@ -178,7 +203,8 @@ public:
         FontScript script,
         FontRole role,
         const std::vector<std::string>& codepointTexts,
-        std::vector<SdfFontLoadReport>* reports = nullptr);
+        std::vector<SdfFontLoadReport>* reports = nullptr,
+        const SdfFont::BakeCheckpoint& checkpoint = {});
 
     // Bake the body chain of every script, so switching language later needs
     // no rebake. This is what the loading screen calls. Separate text sets per
@@ -187,7 +213,8 @@ public:
     bool bakeAllScripts(
         const std::vector<std::string>& latinTexts,
         const std::vector<std::string>& chineseTexts,
-        const std::vector<std::string>& japaneseTexts);
+        const std::vector<std::string>& japaneseTexts,
+        const SdfFont::BakeCheckpoint& checkpoint = {});
 
     std::size_t bakedFaceCount() const;
     std::vector<std::string> bakedFaceIds() const;
@@ -226,6 +253,7 @@ public:
     // False whenever the atlas is not content-driven (the default slice is a
     // guess, and the content knows better) or is missing a character.
     bool cjkFontCovers(const std::vector<std::string>& codepointTexts) const;
+    bool prepareBodyGlyph(FontScript script, std::uint32_t codepoint);
     // Bumped whenever a font atlas (re)loads. Text-measurement caches key on
     // it so entries computed before a lazy CJK load can never go stale.
     std::uint64_t fontEpoch() const { return fontEpoch_; }
@@ -257,6 +285,8 @@ public:
     // so a caller that sets a real timestamp does so after beginFrame().
     void setShaderTime(float seconds);
     void setMaterialLightDirection(float x, float y);
+    // Uses the same azimuth as setMaterialLightDirection. Both arguments are 0..1.
+    void setCharacterKeyLight(float elevation, float intensity);
     // The boundary treatment table the sprite shader reads, uploaded once per
     // frame before drawing, like every other global lighting quantity. The
     // caller owns the materials, so the caller owns this table; the library's
@@ -320,6 +350,10 @@ public:
     // zooms. The default (1,1) keeps the legacy behaviour where density is
     // authored against viewport distance, so existing callers render unchanged.
     void setFogWorldScale(float viewportPerWorldX, float viewportPerWorldY);
+    // Local fog bank in clip-centred coordinates with world-unit half extents
+    // and a world-unit feather. Strength zero disables the bank.
+    void setLocalFog(float centerX, float centerY, float halfWidth, float halfHeight,
+        float feather, float strength);
     // Gameplay vignette for the sprite batch: gentle inward focus, 0
     // disables. Neutral multiply (no tint) so anomaly grades keep owning
     // screen-edge colour. Defaults to 0 - callers that never set it render
@@ -332,30 +366,25 @@ public:
     bool spriteAdditive() const { return spriteAdditive_; }
     // Dynamic resolution (2D super-sampling upscale). In auto mode the render
     // scale tracks a frame-time average between minScale and 1.0; in manual
-    // mode fixedScale is used verbatim. beginDynamicScene returns false when
-    // the effective scale is ~1.0 (render direct, no offscreen pass).
+    // mode fixedScale is used verbatim. At native scale the scene draws
+    // directly unless MSAA or a post-process needs a sampleable scene texture.
     void setDynamicResolution(bool autoMode, float fixedScale, float minScale);
     void updateDynamicResolution(float deltaSeconds);
     float renderScale() const { return dynamicScale_; }
     bool dynamicSceneActive() const { return dynamicSceneActive_; }
-    bool beginDynamicScene(int framebufferWidth, int framebufferHeight);
-    void endDynamicSceneAndPresent(float sharpness);
+    bool beginDynamicScene(int framebufferWidth, int framebufferHeight, bool requireSceneTexture = false);
+    void endDynamicSceneAndPresent(float sharpness, const SceneTemperatureEffects& temperature = {});
+    // Freeze the fully composited framebuffer, independently of scene and blur targets.
+    bool captureFrame(RenderTarget& target, int width, int height);
+    bool presentFrozenFrame(const RenderTarget& target, int width, int height);
     // Binds a companion tangent-space normal map that the sprite batch samples
     // for per-texel detail lighting. Pass nullptr to disable (the shader then
     // falls back to its derivative-based detail path). The texture must stay
     // alive and share the albedo atlas UV layout for the duration of the batch.
     void setSpriteNormalTexture(const Texture2D* normalTexture);
-    // Pairs one sprite texture with the per-part material mask the batch binds
-    // for it (see MaterialKind2D::BuildingSurface). The pair is keyed by the
-    // albedo's GL id, so every flush that draws that texture binds the right
-    // mask without the caller having to know when a flush happens - the batch
-    // breaks on texture change on its own, so this costs one lookup per draw
-    // call. Register again whenever either texture is re-uploaded. Only a
-    // BuildingSurface sprite ever samples a mask, and such a sprite is always
-    // registered in the same frame it is drawn, so an entry left behind by a
-    // texture that has since been destroyed is never read. The whole map is
-    // dropped on device loss, where every id in it dies anyway.
-    // Passing nullptr clears the pairing.
+    // Pairs an albedo with a per-part material mask for the current frame.
+    // Register before submitting sprites and keep both textures alive through
+    // their last flush. A null mask clears the pairing for the given albedo.
     void registerSpriteMaterialMask(const Texture2D* albedo, const Texture2D* mask);
     // Binds a stack of seamlessly tiling detail layers used for world-space
     // detail mapping (see MaterialParams2D::detail). Pass nullptr to disable,
@@ -398,6 +427,23 @@ public:
     // is exactly the camera-anchored behaviour, so a caller that never sets
     // it renders as before.
     void setDetailOrigin(float x, float y);
+
+    // Settled snow over the open ground.
+    //
+    // `amount` is how much of the ground the season has covered, 0..1: it is
+    // the season's business (winter, a snowfall, the melt), not the shader's.
+    // The shader turns it into a coverage MASK, per fragment, from a noise
+    // field anchored to the world - so the edge of the snow is an irregular
+    // line in the world and neighbouring tiles agree about where it runs.
+    //
+    // `tilesPerViewport` converts the shader's world-anchored position into
+    // world TILES, which is what keeps the snow the same size on the ground
+    // whether the camera is zoomed in or out. `noiseScale` is the size of one
+    // drift, in tiles, and `softness` is how wide the edge of the snow is.
+    //
+    // A surface only carries snow if the caller says so, per sprite
+    // (MaterialParams2D::snow): the ground does, walls and props do not.
+    void setGroundSnow(float amount, float tilesPerViewport, float noiseScale, float softness);
     void drawMenuBackground(
         float framebufferAspect,
         float backgroundR,
@@ -440,7 +486,8 @@ public:
     void endFrame();
 
     void beginRectBatch(float framebufferAspect);
-    void flushRectBatch();
+    void flushRectBatch(BatchBreak reason = BatchBreak::Explicit);
+    const RenderMetrics& renderMetrics() const { return renderMetrics_; }
     // Batch submit counters for perf regression tests: incremented only on
     // real GPU submissions (not on empty no-op flushes), reset by beginFrame().
     std::uint64_t rectBatchFlushes() const { return rectBatchFlushes_; }
@@ -495,6 +542,9 @@ public:
         float green = 1.0f,
         float blue = 1.0f,
         float alpha = 1.0f);
+    void drawTexturedRectRotated(
+        float x, float y, float halfWidth, float halfHeight, float angle,
+        float framebufferAspect, const Texture2D& texture, float alpha = 1.0f);
     bool captureBackbufferForBlur(int framebufferWidth, int framebufferHeight);
     bool drawCapturedBlurredRect(
         float x,
@@ -576,7 +626,7 @@ public:
         // art (a boot's sole and shaft) upside down. Applied before shear, which is
         // a screen-space light offset and stays unmirrored.
         float mirrorX = 1.0f);
-    void flushSpriteBatch();
+    void flushSpriteBatch(BatchBreak reason = BatchBreak::Explicit);
     // Marks the cached render target stale. Called by everything in this class
     // that binds a framebuffer (the dynamic-resolution target, the shadow
     // passes) and by beginFrame(), because a frame may draw into a different
@@ -613,6 +663,15 @@ public:
         float blue,
         float alpha = 1.0f);
 
+    struct TextRotation {
+        float pivotX;
+        float pivotY;
+        float cosine;
+        float sine;
+    };
+
+    // Tracking scales the font's default glyph advances. Use the same value
+    // when measuring, fitting and drawing a line.
     void drawText(
         const char* text,
         float x,
@@ -622,7 +681,10 @@ public:
         float red,
         float green,
         float blue,
-        float alpha = 1.0f);
+        float alpha = 1.0f,
+        const TextRotation* rotation = nullptr,
+        float tracking = 1.0f,
+        std::optional<FontRole> role = std::nullopt);
     void drawTextAtBaseline(
         const char* text,
         float x,
@@ -641,7 +703,8 @@ public:
         float framebufferAspect,
         float red,
         float green,
-        float blue);
+        float blue,
+        std::optional<FontRole> role = std::nullopt);
     void drawTextInWidth(
         const std::string& text,
         float anchorX,
@@ -652,13 +715,22 @@ public:
         float framebufferAspect,
         float red,
         float green,
-        float blue);
-    TextMetrics measureText(const std::string& text, float scale) const;
-    float fitTextScale(const std::string& text, float preferredScale, float maxWidth) const;
+        float blue,
+        std::optional<FontRole> role = std::nullopt);
+    TextMetrics measureText(const std::string& text, float scale, float tracking = 1.0f,
+        std::optional<FontRole> role = std::nullopt) const;
+    float fitTextScale(const std::string& text, float preferredScale, float maxWidth, float tracking = 1.0f,
+        std::optional<FontRole> role = std::nullopt) const;
     float estimateTextWidth(const std::string& text, float uiScale) const;
     float textAscent(float uiScale) const;
 
 private:
+    friend class RenderPass;
+    void flushPendingBatches(BatchBreak reason);
+    void flushBeforeScissorChange();
+    static void clearFrameColor();
+    unsigned renderPassDepth_ = 0;
+
     // One baked face plus where it sits in the manifest.
     struct LoadedFace {
         SdfFont font;
@@ -670,7 +742,12 @@ private:
     };
 
     bool hasAnySdfFont() const;
-    const SdfFont& fontForCodepoint(std::uint32_t codepoint) const;
+    bool ensureUpscaleShader();
+    void presentColorTarget(const RenderTarget& target, float sharpness, bool bicubic,
+        float halfWidth, float halfHeight, const SceneTemperatureEffects& temperature = {});
+    const SdfFont& fontForCodepoint(std::uint32_t codepoint, FontRole role) const;
+    const SdfFont* loadRuntimeGlyph(std::uint32_t codepoint);
+    const SdfFont* loadRuntimeGlyphInChain(std::uint32_t codepoint, FontScript script, FontRole role);
     float uiScaleToSdfScale(float uiScale) const;
     float uiScaleToSdfScale(float uiScale, const SdfFont& font) const;
     bool drawTexturedQuad(
@@ -684,11 +761,13 @@ private:
         float red,
         float green,
         float blue,
-        float alpha);
+        float alpha,
+        float angle = 0.0f);
 
     void initializeSquareMesh();
     void initializeTexturedMesh();
     void initializeBatchMesh();
+    void initializeCompactQuadStreams();
     void appendClipRectQuad(
         float x,
         float y,
@@ -774,7 +853,10 @@ private:
         float red,
         float green,
         float blue,
-        float alpha);
+        float alpha,
+        float smoothing,
+        float atlasSlot,
+        const TextRotation* rotation);
     void beginSdfTextBatch(float framebufferAspect);
     bool enqueueSdfGlyph(
         float x,
@@ -785,13 +867,25 @@ private:
         float red,
         float green,
         float blue,
-        float alpha);
-    void flushSdfTextBatch();
-    // Grows the batch store to hold at least vertexCount vertices. SubData past
-    // the end of the store is a GL_INVALID_VALUE that leaves the draw reading
-    // whatever the previous submission left there, so every flush that only
-    // fills the store has to ask first.
-    void ensureBatchBuffer(std::size_t vertexCount);
+        float alpha,
+        float smoothing,
+        GLuint atlasTexture,
+        const TextRotation* rotation);
+    void flushSdfTextBatch(BatchBreak reason = BatchBreak::Explicit);
+    RenderMetrics::Work& renderWork(RenderWork work);
+    void recordDraw(RenderWork work, GLsizei vertices);
+    void drawTriangles(RenderWork work, GLsizei vertices);
+    void uploadVertexData(RenderWork work, GLsizeiptr bytes, const void* data);
+    void updateVertexData(RenderWork work, GLsizeiptr bytes, const void* data);
+    bool createTarget(RenderWork work, RenderTarget& target, int width, int height, int samples = 0);
+    void bindTarget(RenderWork work, const RenderTarget& target);
+    struct QuadStream {
+        std::unique_ptr<VertexArray> vao;
+        std::unique_ptr<VertexBuffer> vbo;
+        std::size_t capacityBytes = 0;
+    };
+    void uploadCompactQuads(QuadStream& stream, RenderWork work, std::size_t bytes, const void* data);
+    void drawCompactQuads(RenderWork work, std::size_t vertexCount);
     void initializeSdfFont();
     void ensureCjkFont();
     // Bakes the default-slice body face of one script when none exists. With
@@ -813,7 +907,8 @@ private:
     bool bakeFace(
         const FontFace& face,
         const std::vector<std::string>& texts,
-        bool contentDriven);
+        bool contentDriven,
+        const SdfFont::BakeCheckpoint& checkpoint = {});
     // The baked face with that manifest id, or nullptr.
     const LoadedFace* loadedFace(const std::string& id) const;
     // The baked face a script's body chain starts with, or nullptr. Used for
@@ -831,7 +926,8 @@ private:
     // false clears and redraws everything.
     void renderShadowMapPass(bool incremental);
     void renderPolygonShadowPass();
-    void renderContactShadowPass();
+    bool renderContactShadowPass();
+    void drawLitSpriteBatch(bool hasShadowPass);
     void blurShadowMap();
     void initializePolygonShadowMesh();
 
@@ -842,6 +938,10 @@ private:
     std::unique_ptr<VertexBuffer> texturedVbo_;
     std::unique_ptr<VertexArray> batchVao_;
     std::unique_ptr<VertexBuffer> batchVbo_;
+    std::unique_ptr<VertexBuffer> shadowElementBuffer_;
+    std::unique_ptr<VertexBuffer> quadElementBuffer_;
+    QuadStream rectStream_;
+    QuadStream sdfStream_;
     std::unique_ptr<VertexArray> polygonShadowVao_;
     std::unique_ptr<VertexBuffer> polygonShadowVbo_;
     std::unique_ptr<VertexArray> contactShadowVao_;
@@ -902,20 +1002,38 @@ private:
         float transitionAxis = 0.0f;
         float transitionJitter = 0.0f;
         float transitionOrigin = 0.0f;
+        // Step (height) edges, 4 bits per side, North/East/South/West low to
+        // high: 0 = none, 1..4 = sunlit lip 1..4 px wide, 5..9 = shadow lip
+        // 1..5 px wide. Its own attribute because the 24-bit packed float is
+        // full: flags 3 + cornerStyle 5 + edgeMask 16, and a float only holds
+        // 24 bits of integer exactly. Nothing reads it but the ground shader
+        // path, and it defaults to 0 for every other sink.
+        float heightEdges = 0.0f;
+        // Settled snow on this surface, 0..1 (MaterialParams2D::snow). Its own
+        // attribute for the same reason as heightEdges: the packed float is
+        // full, and snow is a quantity rather than a bit.
+        float snow = 0.0f;
     };
 
     std::vector<BatchVertex> spriteBatch_;
-    std::vector<BatchVertex> rectBatch_;
-    std::vector<BatchVertex> sdfTextBatch_;
+    std::vector<std::uint16_t> shadowIndices_;
+    struct RectVertex {
+        float x, y;
+        float r, g, b, a;
+    };
+    struct SdfVertex {
+        float x, y;
+        float u, v;
+        float r, g, b, a;
+        float smoothing;
+        float atlasSlot;
+    };
+    std::vector<RectVertex> rectBatch_;
+    std::vector<SdfVertex> sdfTextBatch_;
     float batchAspect_ = 1.0f;
     float rectBatchAspect_ = 1.0f;
     float sdfBatchAspect_ = 1.0f;
-    float sdfBatchScale_ = 1.0f;
     unsigned int batchTextureId_ = 0;
-    // Size of the store behind batchVbo_, in bytes. Sprite flushes re-specify
-    // the store to what they carry; rect and SDF flushes only fill it, so they
-    // have to grow it first when their batch is larger.
-    std::size_t batchBufferBytes_ = 0;
     bool batchActive_ = false;
     bool rectBatchActive_ = false;
     bool sdfBatchActive_ = false;
@@ -923,6 +1041,8 @@ private:
     std::uint64_t rectBatchFlushes_ = 0;
     std::uint64_t sdfBatchFlushes_ = 0;
     std::uint64_t spriteBatchFlushes_ = 0;
+    RenderMetrics renderMetrics_;
+    GlResourceContext deviceContext_;
     unsigned int backdropTextureId_ = 0;
     int backdropTextureWidth_ = 0;
     int backdropTextureHeight_ = 0;
@@ -938,6 +1058,8 @@ private:
     bool edgeStyleTableDirty_ = true;
     float materialLightDirectionX_ = -0.42f;
     float materialLightDirectionY_ = 0.68f;
+    float characterLightElevation_ = 0.5f;
+    float characterLightIntensity_ = 0.65f;
     float daylightFactor_ = 1.0f;
     float ambientR_ = 0.08f;
     float ambientG_ = 0.07f;
@@ -963,11 +1085,21 @@ private:
     float fogCenterY_ = 0.0f;
     float fogWorldScaleX_ = 1.0f;
     float fogWorldScaleY_ = 1.0f;
+    std::array<float, 4> localFogBounds_{};
+    float localFogFeather_ = 1.0f;
+    float localFogStrength_ = 0.0f;
     // Anchor for the world-space detail field, in clip space. (0,0) keeps the
     // field camera-anchored, which is what every caller rendered before the
     // anchor existed.
     float detailOriginX_ = 0.0f;
     float detailOriginY_ = 0.0f;
+    // The snow layer over the open ground: how much of it there is, how many
+    // world tiles fit in a viewport unit, the size of one drift and how soft
+    // the edge of the snow is. See setGroundSnow.
+    float groundSnowAmount_ = 0.0f;
+    float groundSnowTilesPerViewport_ = 1.0f;
+    float groundSnowNoiseScale_ = 0.25f;
+    float groundSnowSoftness_ = 0.12f;
     float vignetteStrength_ = 0.0f;
     bool spriteAdditive_ = false;
     // Dynamic resolution state. The offscreen target is owned here so its
@@ -984,6 +1116,20 @@ private:
     bool qualityAuto_ = false;
     float qualityCooldown_ = 0.0f;
     RenderTarget dynamicTarget_;
+    struct DynamicTargetRequest {
+        int width = 0;
+        int height = 0;
+        int samples = 0;
+        bool scaled = false;
+
+        bool operator==(const DynamicTargetRequest& other) const {
+            return width == other.width && height == other.height
+                && samples == other.samples && scaled == other.scaled;
+        }
+    };
+    // Cache failed and fallback allocations until the request changes.
+    DynamicTargetRequest dynamicTargetRequest_;
+    bool upscaleUnavailable_ = false;
     int dynamicScreenWidth_ = 0;
     int dynamicScreenHeight_ = 0;
     bool dynamicSceneActive_ = false;
@@ -1014,16 +1160,16 @@ private:
     // Shadow cache: avoids re-rendering the shadow map when the caster set,
     // frame index, and quality-dependent resolution have not changed.
     const ShadowCaster2D* cachedShadowCasters_ = nullptr;
+    const ShadowCaster2D* cachedContactCasters_ = nullptr;
+    float cachedContactShadowAlpha_ = 0.0f;
+    float cachedContactAspect_ = 0.0f;
     std::uint64_t cachedShadowFrame_ = 0;
     int cachedShadowWidth_ = 0;
     int cachedShadowHeight_ = 0;
     bool cachedShadowEnabled_ = false;
-    // True while the current sprite batch holds ground-projected texture-shadow
-    // copies. Those copies only enter the shadow map when the batch flushes, so
-    // a flush that carries new ones must re-render the map even when every
-    // cache key above matches - otherwise the copies are discarded by the lit
-    // pass and the casters silently lose their shadows.
-    bool batchHasShadowCopies_ = false;
+    // Rotated caster submissions request an incremental refresh of a cached
+    // map. Keep that refresh policy independent of which quads a redraw uses.
+    bool batchRefreshesShadowMap_ = false;
     const Texture2D* spriteNormalTexture_ = nullptr;
     const Texture2DArray* spriteDetailTexture_ = nullptr;
     // Building texture array: all building elevations packed into one
@@ -1047,8 +1193,7 @@ private:
     GLint renderTargetFbo_ = 0;
     GLint renderTargetViewport_[4] = {0, 0, 0, 0};
     bool renderTargetKnown_ = false;
-    // Per-part material masks paired with the sprite texture they belong to.
-    // Not owned; cleared on device loss so no recycled id can mis-pair.
+    // Borrowed masks keyed by the albedo texture id for the current frame.
     std::unordered_map<unsigned int, const Texture2D*> spriteMaterialMasks_;
     std::vector<PolygonShadowVertex> polygonShadowVertices_;
     std::vector<PolygonShadowVertex> contactShadowVertices_;
@@ -1063,7 +1208,8 @@ private:
     // the same caster pointer must rebuild.
     float triangulatedCastersAspect_ = -1.0f;
     float triangulatedContactCastersAspect_ = -1.0f;
-    static constexpr std::size_t kMaxBatchVertices = 24 * 1024;
+    static constexpr std::size_t kMaxCompactVertices = 16 * 1024;
+    static constexpr std::size_t kMaxPolygonShadowVertices = 24 * 1024;
     static constexpr std::size_t kMaxContactShadowVertices = 1024;
 
     // Heap-owned so a later bake cannot move an SdfFont out from under a
@@ -1076,7 +1222,8 @@ private:
     // Re-entrancy guard: ensureFontFaces() bakes a face, and the bake path asks
     // ensureFontFaces() again. One level in, the answer is "already being done".
     bool ensureFontFacesBusy_ = false;
-    const SdfFont* sdfBatchFont_ = nullptr;
+    std::array<GLuint, 4> sdfBatchAtlases_{};
+    std::size_t sdfBatchAtlasCount_ = 0;
     std::uint64_t fontEpoch_ = 0;
 };
 

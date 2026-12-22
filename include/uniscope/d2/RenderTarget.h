@@ -8,6 +8,8 @@
 #ifndef UNISCOPE_D2_RENDER_TARGET_H
 #define UNISCOPE_D2_RENDER_TARGET_H
 
+#include "uniscope/d2/GlResourceContext.h"
+
 #include <cstdint>
 
 namespace uniscope::d2 {
@@ -54,14 +56,14 @@ public:
         int samples = 0);
     void destroy();
     void bind() const;
+    void bindForDrawing() const;
     void unbind(int screenWidth, int screenHeight) const;
-    // Copies the multisampled surface into the resolve texture. Leaves the
-    // read/draw framebuffer bindings on this target; the caller rebinds its own
-    // destination afterwards as it already must after bind().
+    // Copies the entire multisampled surface into the resolve texture and
+    // restores the caller's separate read and draw bindings.
     void resolve() const;
 
-    bool valid() const { return fbo_ != 0; }
-    TextureHandle colorTexture() const { return TextureHandle{colorTexture_}; }
+    bool valid() const { return fbo_ != 0 && resourceContext_.matches(); }
+    TextureHandle colorTexture() const { return TextureHandle{valid() ? colorTexture_ : 0}; }
     int width() const { return width_; }
     int height() const { return height_; }
     // The sample count actually in use: 0 or 1 when the target is single
@@ -72,6 +74,7 @@ public:
 private:
     // GL object names. Kept as plain integers so this header does not pull a
     // platform graphics header into every consumer.
+    GlResourceContext resourceContext_;
     unsigned int fbo_ = 0;
     unsigned int resolveFbo_ = 0;
     unsigned int colorTexture_ = 0;

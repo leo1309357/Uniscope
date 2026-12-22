@@ -49,6 +49,9 @@ void AnimationPlayer2D::ensureBuffers() {
     prevRot_ = clipRot_;
     prevScaleX_ = clipScaleX_;
     prevScaleY_ = clipScaleY_;
+    sampledPose_.clear();
+    sampledPose_.reserve(count);
+    fadeSource_.clear();
 }
 
 void AnimationPlayer2D::play(const AnimationClip2D* clip, bool restart) {
@@ -59,7 +62,8 @@ void AnimationPlayer2D::play(const AnimationClip2D* clip, bool restart) {
         // Re-selecting the active clip finishes any pending fade instead of
         // restarting it, which keeps rapid state churn from stuttering.
         if (blending_) {
-            previous_ = clip;
+            previous_ = nullptr;
+            fadeSource_.clear();
             blend_ = 1.0f;
             blending_ = false;
         }
@@ -67,6 +71,8 @@ void AnimationPlayer2D::play(const AnimationClip2D* clip, bool restart) {
     }
     clip_ = clip;
     previous_ = nullptr;
+    fadeSource_.clear();
+    sampledPose_.clear();
     previousTime_ = time_;
     time_ = 0.0f;
     blend_ = 1.0f;
@@ -85,10 +91,37 @@ void AnimationPlayer2D::crossFade(const AnimationClip2D* clip, float blendSecond
         return;
     }
 
-    previous_ = clip_;
-    previousTime_ = time_;
+    // A second transition starts from the blend the player actually wrote.
+    // Use clip output rather than the skeleton, which can carry overlays.
+    if (blending_ && !sampledPose_.empty()) {
+        fadeSource_ = sampledPose_;
+        previous_ = nullptr;
+    } else if (!blending_) {
+        fadeSource_.clear();
+        previous_ = clip_;
+        previousTime_ = time_;
+        previousTimeScale_ = timeScale_;
+    }
     clip_ = clip;
     time_ = 0.0f;
+    blend_ = 0.0f;
+    blendRate_ = 1.0f / blendSeconds;
+    blending_ = true;
+}
+
+void AnimationPlayer2D::crossFadeFromCurrentPose(const AnimationClip2D* clip, float blendSeconds) {
+    if (clip == nullptr) {
+        return;
+    }
+    play(clip, true);
+    if (target_ == nullptr || target_->boneCount() == 0 || blendSeconds <= 0.0f) {
+        return;
+    }
+    ensureBuffers();
+    fadeSource_.reserve(target_->boneCount());
+    for (const Bone2D& bone : target_->bones()) {
+        fadeSource_.push_back({bone.localX, bone.localY, bone.rotation, bone.scaleX, bone.scaleY});
+    }
     blend_ = 0.0f;
     blendRate_ = 1.0f / blendSeconds;
     blending_ = true;
@@ -136,7 +169,7 @@ void AnimationPlayer2D::update(float deltaSeconds) {
         }
     }
     if (previous_ != nullptr) {
-        previousTime_ += step;
+        previousTime_ += deltaSeconds * previousTimeScale_;
         if (previous_->duration() > 0.0f) {
             previousTime_ = previous_->looping() ? std::fmod(previousTime_, previous_->duration())
                                                 : std::min(previousTime_, previous_->duration());
@@ -148,6 +181,7 @@ void AnimationPlayer2D::update(float deltaSeconds) {
         if (blend_ >= 1.0f) {
             blending_ = false;
             previous_ = nullptr;
+            fadeSource_.clear();
         }
     }
 
@@ -197,7 +231,8 @@ void AnimationPlayer2D::writePose() {
         previous_->sample(previousTime_, prevX_, prevY_, prevRot_, prevScaleX_, prevScaleY_);
     }
 
-    const float weight = std::clamp(blend_, 0.0f, 1.0f);
+    const float weight = blend_ * blend_ * (3.0f - 2.0f * blend_);
+    sampledPose_.resize(count);
     for (std::size_t index = 0; index < count; ++index) {
         if (clip_ == nullptr) {
             break;
@@ -208,16 +243,21 @@ void AnimationPlayer2D::writePose() {
         float scaleX = clipScaleX_[index];
         float scaleY = clipScaleY_[index];
 
-        if (previous_ != nullptr && weight < 1.0f) {
+        if (blending_ && (previous_ != nullptr || !fadeSource_.empty())) {
+            const BoneBind2D source = fadeSource_.empty()
+                ? BoneBind2D{prevX_[index], prevY_[index], prevRot_[index],
+                             prevScaleX_[index], prevScaleY_[index]}
+                : fadeSource_[index];
             const float inverse = 1.0f - weight;
-            x = prevX_[index] * inverse + x * weight;
-            y = prevY_[index] * inverse + y * weight;
+            x = source.x * inverse + x * weight;
+            y = source.y * inverse + y * weight;
             // Blend along the short arc: a naive lerp spins the long way
             // around whenever the two poses straddle +-pi.
-            rotation = prevRot_[index] + shortestAngleDelta(prevRot_[index], rotation) * weight;
-            scaleX = prevScaleX_[index] * inverse + scaleX * weight;
-            scaleY = prevScaleY_[index] * inverse + scaleY * weight;
+            rotation = source.rotation + shortestAngleDelta(source.rotation, rotation) * weight;
+            scaleX = source.scaleX * inverse + scaleX * weight;
+            scaleY = source.scaleY * inverse + scaleY * weight;
         }
+        sampledPose_[index] = {x, y, rotation, scaleX, scaleY};
         target_->setLocalTransform(static_cast<int>(index), x, y, rotation);
         target_->setLocalScale(static_cast<int>(index), scaleX, scaleY);
     }
@@ -230,6 +270,8 @@ void AnimationPlayer2D::reset() {
     blend_ = 1.0f;
     blending_ = false;
     previous_ = nullptr;
+    sampledPose_.clear();
+    fadeSource_.clear();
     if (target_ != nullptr) {
         target_->resetToRestPose();
         target_->solve();

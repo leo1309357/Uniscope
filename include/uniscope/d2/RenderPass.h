@@ -30,6 +30,7 @@ public:
     const RenderPassStats& stats() const { return stats_; }
 
 private:
+    void execute(Context2D& context, RenderTarget* target, const DrawFn& draw);
     RenderPassStats stats_;
 };
 

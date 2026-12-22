@@ -11,6 +11,8 @@
 #include "uniscope/d2/Types.h"
 
 #include "GlCompat.h"
+#include "uniscope/d2/GlResourceContext.h"
+#include <functional>
 
 #include <string>
 #include <type_traits>
@@ -112,7 +114,17 @@ public:
         int cellsPerRow,
         uniscope::d2::TextureQuality quality = uniscope::d2::TextureQuality::High,
         int cellsPerColumn = -1,
-        int channels = 4);
+        int channels = 4,
+        std::vector<unsigned char>* cellMipPixels = nullptr);
+
+    // Updates bottom-up grid cells in an RGBA power-of-two atlas. The writer
+    // fills one tightly packed cell. Keep the one-texel-per-cell level from
+    // loadCellPreservingFromPixels so the coarser whole-atlas mips stay exact.
+    bool updateAtlasCells(
+        int grid,
+        const std::vector<int>& cells,
+        std::vector<unsigned char>& cellMipPixels,
+        const std::function<void(int, unsigned char*)>& writeCell) const;
 
     // Re-applies the tier's sampler state. Whether a mip chain exists is a
     // property of the upload, remembered here, so a tier change can never ask
@@ -200,8 +212,8 @@ public:
         applyFilter(static_cast<uniscope::d2::TextureQuality>(static_cast<int>(quality)));
     }
 
-    bool valid() const { return textureId_ != 0; }
-    GLuint id() const { return textureId_; }
+    bool valid() const { return id() != 0; }
+    GLuint id() const { return resourceContext_.matches() ? textureId_ : 0; }
     int width() const { return width_; }
     int height() const { return height_; }
     float aspect() const;
@@ -216,6 +228,7 @@ private:
         bool flipVertical = false,
         TextureWrap2D wrap = TextureWrap2D::ClampToEdge);
 
+    GlResourceContext resourceContext_;
     GLuint textureId_ = 0;
     int width_ = 0;
     int height_ = 0;

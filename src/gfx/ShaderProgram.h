@@ -9,6 +9,7 @@
 #define UNISCOPE_D2_GFX_SHADER_PROGRAM_H
 
 #include "GlCompat.h"
+#include "uniscope/d2/GlResourceContext.h"
 
 #include <cstdint>
 #include <string>
@@ -67,6 +68,7 @@ private:
 
     UniformSlot& uniformSlot(const char* name) const;
 
+    GlResourceContext resourceContext_;
     GLuint id_ = 0;
     mutable std::unordered_map<std::string, UniformSlot> uniforms_;
 };

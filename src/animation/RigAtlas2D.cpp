@@ -17,6 +17,24 @@ bool validSlot(const RigAtlasLayout2D& layout, int slot) {
     return slot >= 0 && slot < layout.slotCount && layout.cellSize() > 0;
 }
 
+// Nearest resampling onto a transparent cell. Straight-alpha source-over
+// preserves the source bytes, with RGB zeroed when alpha is zero.
+void writeScaledCell(unsigned char* target, int stride, int cell,
+    const std::vector<unsigned char>& source, int width, int height) {
+    for (int y = 0; y < cell; ++y) {
+        const std::size_t row = static_cast<std::size_t>(y * height / cell) * width;
+        auto* targetRow = target + static_cast<std::size_t>(y) * stride * 4;
+        for (int x = 0; x < cell; ++x) {
+            const unsigned char* texel = source.data() + (row + x * width / cell) * 4;
+            if (texel[3] != 0) {
+                std::copy_n(texel, 4, targetRow + x * 4);
+            } else {
+                std::fill_n(targetRow + x * 4, 4, 0);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int rigAtlasOpaqueTexels(
@@ -97,50 +115,8 @@ void rigAtlasCompositeCell(
     }
     const int originX = (slot % layout.grid) * cell;
     const int originY = (layout.grid - 1 - slot / layout.grid) * cell;
-    // The source is stretched across the whole cell whatever resolution it was
-    // authored at; nearest-neighbour keeps pixel-art edges crisp and never
-    // invents colours at a soft edge the way bilinear on straight alpha would.
-    //
-    // A bound slot REPLACES its cell: clear it to transparent first, because
-    // compositing over the procedural base leaves procedural art showing
-    // through every transparent texel of the author's PNG.
-    for (int ty = 0; ty < cell; ++ty) {
-        for (int tx = 0; tx < cell; ++tx) {
-            const std::size_t cleared = static_cast<std::size_t>(
-                ((originY + ty) * layout.atlasSize + (originX + tx)) * 4);
-            atlasPixels[cleared] = 0;
-            atlasPixels[cleared + 1] = 0;
-            atlasPixels[cleared + 2] = 0;
-            atlasPixels[cleared + 3] = 0;
-        }
-    }
-    for (int y = 0; y < cell; ++y) {
-        for (int x = 0; x < cell; ++x) {
-            const int srcX = (x * srcWidth) / cell;
-            const int srcY = (y * srcHeight) / cell;
-            const std::size_t source = static_cast<std::size_t>((srcY * srcWidth + srcX) * 4);
-            const std::size_t target = static_cast<std::size_t>(
-                ((originY + y) * layout.atlasSize + (originX + x)) * 4);
-            const float srcA = static_cast<float>(srcPixels[source + 3]) / 255.0f;
-            const float dstA = static_cast<float>(atlasPixels[target + 3]) / 255.0f;
-            // Straight-alpha "source over" onto the cleared cell, with the
-            // output alpha composed too.
-            const float outA = srcA + dstA * (1.0f - srcA);
-            for (int channel = 0; channel < 3; ++channel) {
-                const float srcC =
-                    static_cast<float>(srcPixels[source + static_cast<std::size_t>(channel)]);
-                const float dstC =
-                    static_cast<float>(atlasPixels[target + static_cast<std::size_t>(channel)]);
-                const float outC = outA > 0.0f
-                    ? (srcC * srcA + dstC * dstA * (1.0f - srcA)) / outA
-                    : 0.0f;
-                atlasPixels[target + static_cast<std::size_t>(channel)] =
-                    static_cast<unsigned char>(outC + 0.5f);
-            }
-            atlasPixels[target + 3] =
-                static_cast<unsigned char>(outA * 255.0f + 0.5f);
-        }
-    }
+    auto* target = atlasPixels.data() + (static_cast<std::size_t>(originY) * layout.atlasSize + originX) * 4;
+    writeScaledCell(target, layout.atlasSize, cell, srcPixels, srcWidth, srcHeight);
 }
 
 bool RigAtlas2D::configure(const RigAtlasLayout2D& layout) {
@@ -161,18 +137,25 @@ bool RigAtlas2D::configure(const RigAtlasLayout2D& layout) {
     variantHeights_.assign(variants, 0);
     hasVariant_.assign(variants, 0);
     activeFacing_ = 0;
+    uploadedFacing_ = 0;
+    cellMipPixels_.clear();
     texture_ = Texture2D{};
     atlasPixels_.clear();
     // UVs are arithmetic over the grid and need no GL, so they are registered
     // before any context check: a headless caller must still resolve its skin.
     frames_.assign(slots, UvRect{});
+    // A half-texel inset protects level zero. Reserve room for the filter
+    // footprint at lower mip levels, where a neighbouring sprite can bleed
+    // into a transparent edge of a narrow, distant limb.
+    const float inset = std::clamp(static_cast<float>(layout_.cellSize()) * 0.125f, 0.5f, 4.0f);
     for (int index = 0; index < layout_.slotCount; ++index) {
-        frames_[static_cast<std::size_t>(index)] = cellUv(
+        frames_[static_cast<std::size_t>(index)] = cellUvInset(
             index % layout_.grid,
             index / layout_.grid,
             layout_.grid,
             layout_.grid,
-            layout_.atlasSize);
+            layout_.atlasSize,
+            inset);
     }
     return true;
 }
@@ -188,6 +171,10 @@ void RigAtlas2D::setUploadGate(Gate gate) {
 
 void RigAtlas2D::setVariantGate(std::function<bool(int, int)> gate) {
     variantGate_ = std::move(gate);
+}
+
+void RigAtlas2D::setVariantFallback(std::function<int(int)> fallback) {
+    variantFallback_ = std::move(fallback);
 }
 
 void RigAtlas2D::skipFrame(int slot) {
@@ -217,6 +204,14 @@ int RigAtlas2D::variantIndex(int slot, int facing) const {
     return slot * layout_.facingCount + facing;
 }
 
+int RigAtlas2D::effectiveVariantIndex(int slot, int facing) const {
+    if (hasVariant(slot, facing)) {
+        return variantIndex(slot, facing);
+    }
+    const int fallback = variantFallback_ ? variantFallback_(facing) : -1;
+    return hasVariant(slot, fallback) ? variantIndex(slot, fallback) : -1;
+}
+
 bool RigAtlas2D::variantAllowed(int slot, int facing) const {
     if (!validSlot(layout_, slot)
         || facing < 0 || facing >= layout_.facingCount
@@ -224,18 +219,6 @@ bool RigAtlas2D::variantAllowed(int slot, int facing) const {
         return false;
     }
     return variantGate_ ? variantGate_(slot, facing) : true;
-}
-
-bool RigAtlas2D::facingHasVariants(int facing) const {
-    if (facing < 0 || facing >= layout_.facingCount) {
-        return false;
-    }
-    for (int slot = 0; slot < layout_.slotCount; ++slot) {
-        if (hasVariant_[static_cast<std::size_t>(variantIndex(slot, facing))]) {
-            return true;
-        }
-    }
-    return false;
 }
 
 void RigAtlas2D::clearBindings() {
@@ -256,78 +239,30 @@ void RigAtlas2D::clearBindings() {
 
 void RigAtlas2D::buildProcedural() {
     clearBindings();
-    // Regenerating from scratch throws away any art that was bound over the
-    // top, so the external flags and the variant tables go with it.
-    if (fullPainter_ && uploadAllowed()) {
-        atlasPixels_ = fullPainter_();
-        texture_ = Texture2D::loadCellPreservingFromPixels(
-            atlasPixels_,
-            layout_.atlasSize,
-            layout_.atlasSize,
-            layout_.grid,
-            TextureQuality::High);
-    } else if (!uploadAllowed()) {
-        // Headless: drop the texture handle; frames and bindings stay usable.
-        texture_ = Texture2D{};
-    }
-}
-
-void RigAtlas2D::repaintProcedural() {
-    const std::size_t slots = static_cast<std::size_t>(layout_.slotCount);
-    const std::size_t variants = slots * static_cast<std::size_t>(layout_.facingCount);
-    std::vector<std::vector<unsigned char>> keptExternal(slots);
-    std::vector<int> keptWidths(slots, 0);
-    std::vector<int> keptHeights(slots, 0);
-    std::vector<char> keptFlags(slots, 0);
-    for (std::size_t index = 0; index < slots; ++index) {
-        keptExternal[index] = std::move(externalPixels_[index]);
-        keptWidths[index] = externalWidths_[index];
-        keptHeights[index] = externalHeights_[index];
-        keptFlags[index] = external_[index];
-    }
-    std::vector<std::vector<unsigned char>> keptVariantPixels(variants);
-    std::vector<int> keptVariantWidths(variants, 0);
-    std::vector<int> keptVariantHeights(variants, 0);
-    std::vector<char> keptHasVariant(variants, 0);
-    for (std::size_t index = 0; index < variants; ++index) {
-        keptVariantPixels[index] = std::move(variantPixels_[index]);
-        keptVariantWidths[index] = variantWidths_[index];
-        keptVariantHeights[index] = variantHeights_[index];
-        keptHasVariant[index] = hasVariant_[index];
-    }
-
-    buildProcedural();
-
-    for (std::size_t index = 0; index < slots; ++index) {
-        externalPixels_[index] = std::move(keptExternal[index]);
-        externalWidths_[index] = keptWidths[index];
-        externalHeights_[index] = keptHeights[index];
-        external_[index] = keptFlags[index];
-    }
-    for (std::size_t index = 0; index < variants; ++index) {
-        variantPixels_[index] = std::move(keptVariantPixels[index]);
-        variantWidths_[index] = keptVariantWidths[index];
-        variantHeights_[index] = keptVariantHeights[index];
-        hasVariant_[index] = keptHasVariant[index];
-    }
-    // Headless-safe: declines without a context or base atlas, leaving the
-    // restored payloads in place for the next upload.
+    cellMipPixels_.clear();
+    texture_ = {};
     rebuildAndUpload();
 }
 
-void RigAtlas2D::repaintSlots(const int* slots, std::size_t count) {
-    if (slots == nullptr || count == 0) {
+void RigAtlas2D::repaintProcedural() {
+    if (!uploadAllowed()) {
+        // The master is regenerated from its painter when GL returns. The
+        // decoded external and directional art remains available.
+        atlasPixels_.clear();
+        cellMipPixels_.clear();
+        texture_ = {};
         return;
     }
-    // Nothing uploaded yet: the first build/rebuild picks the state up, so
-    // there is no work.
-    if (!uploadAllowed() || atlasPixels_.empty() || !texture_.valid()) {
-        return;
+    if (fullPainter_) {
+        atlasPixels_ = fullPainter_();
+        rebuildAndUpload();
     }
-    const int cell = layout_.cellSize();
+}
 
-    // 1) Refresh the procedural master for just these cells, so a later full
-    //    rebuildAndUpload still composes the correct pixels.
+void RigAtlas2D::repaintSlots(const int* slots, std::size_t count) {
+    if (slots == nullptr || count == 0 || !uploadAllowed() || atlasPixels_.empty()) {
+        return;
+    }
     if (cellPainter_) {
         for (std::size_t i = 0; i < count; ++i) {
             if (validSlot(layout_, slots[i])) {
@@ -335,53 +270,46 @@ void RigAtlas2D::repaintSlots(const int* slots, std::size_t count) {
             }
         }
     }
+    if (!texture_.valid() || !uploadSlots(slots, count)) {
+        rebuildAndUpload();
+    }
+}
 
-    // 2) Composite the per-cell overrides onto a copy (the master stays
-    //    procedural, exactly as the full path keeps it) and upload only the
-    //    touched cells.
-    std::vector<unsigned char> composited = atlasPixels_;
-    const int active = activeFacing_;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (!validSlot(layout_, slots[i])) {
-            continue;
-        }
-        const std::size_t slot = static_cast<std::size_t>(slots[i]);
-        if (external_[slot]) {
-            rigAtlasCompositeCell(
-                composited,
-                layout_,
-                slots[i],
-                externalPixels_[slot],
-                externalWidths_[slot],
-                externalHeights_[slot]);
-        }
-        const int variant = variantIndex(slots[i], active);
-        if (hasVariant_[static_cast<std::size_t>(variant)]) {
-            rigAtlasCompositeCell(
-                composited,
-                layout_,
-                slots[i],
-                variantPixels_[static_cast<std::size_t>(variant)],
-                variantWidths_[static_cast<std::size_t>(variant)],
-                variantHeights_[static_cast<std::size_t>(variant)]);
+void RigAtlas2D::composeSlot(int slot, unsigned char* target, int stride) const {
+    const auto index = static_cast<std::size_t>(slot);
+    const int variant = effectiveVariantIndex(slot, activeFacing_);
+    const int cell = layout_.cellSize();
+    if (variant >= 0) {
+        writeScaledCell(target, stride, cell, variantPixels_[variant], variantWidths_[variant], variantHeights_[variant]);
+    } else if (external_[index]) {
+        writeScaledCell(target, stride, cell, externalPixels_[index], externalWidths_[index], externalHeights_[index]);
+    } else {
+        const auto* source = atlasPixels_.data()
+            + (static_cast<std::size_t>(slotOriginY(slot)) * layout_.atlasSize + slotOriginX(slot)) * 4;
+        for (int row = 0; row < cell; ++row) {
+            std::copy_n(source + static_cast<std::size_t>(row) * layout_.atlasSize * 4,
+                static_cast<std::size_t>(cell) * 4, target + static_cast<std::size_t>(row) * stride * 4);
         }
     }
-    for (std::size_t i = 0; i < count; ++i) {
-        if (!validSlot(layout_, slots[i])) {
-            continue;
-        }
-        texture_.updateRegion(
-            composited,
-            layout_.atlasSize,
-            slotOriginX(slots[i]),
-            slotOriginY(slots[i]),
-            cell,
-            cell);
-        // updateRegion only touches level 0; rebuild this cell's minified
-        // levels too, or a downscaled figure keeps showing the old eyes.
-        texture_.refreshCellMipmaps(
-            composited, layout_.atlasSize, layout_.grid, slots[i]);
+}
+
+bool RigAtlas2D::uploadSlots(const int* slots, std::size_t count) {
+    if (count == 0) {
+        return true;
     }
+    const int cellSize = layout_.cellSize();
+    const int grid = layout_.grid;
+    std::vector<int> cells;
+    cells.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (validSlot(layout_, slots[i])) {
+            cells.push_back(slotOriginY(slots[i]) / cellSize * grid + slots[i] % grid);
+        }
+    }
+    return texture_.updateAtlasCells(grid, cells, cellMipPixels_, [this, grid, cellSize](int cell, unsigned char* target) {
+        const int slot = (grid - 1 - cell / grid) * grid + cell % grid;
+        composeSlot(slot, target, cellSize);
+    });
 }
 
 bool RigAtlas2D::setSlotImage(int slot, const std::string& path) {
@@ -400,18 +328,18 @@ bool RigAtlas2D::setSlotImage(int slot, const std::string& path) {
     std::vector<unsigned char> previousPixels = std::move(externalPixels_[index]);
     const int previousWidth = externalWidths_[index];
     const int previousHeight = externalHeights_[index];
+    const char previousFlag = external_[index];
+    external_[index] = 1;
     externalPixels_[index] = std::move(replacement.pixels);
     externalWidths_[index] = replacement.width;
     externalHeights_[index] = replacement.height;
     if (!rebuildAndUpload()) {
+        external_[index] = previousFlag;
         externalPixels_[index] = std::move(previousPixels);
         externalWidths_[index] = previousWidth;
         externalHeights_[index] = previousHeight;
         return false;
     }
-    // Recorded only here, after the re-upload, so the flag means the art is
-    // actually on the GPU rather than merely that a file was named.
-    external_[index] = 1;
     return true;
 }
 
@@ -427,16 +355,18 @@ bool RigAtlas2D::bindSlotVariant(int slot, int facing, const std::string& path) 
     std::vector<unsigned char> previousPixels = std::move(variantPixels_[index]);
     const int previousWidth = variantWidths_[index];
     const int previousHeight = variantHeights_[index];
+    const char previousFlag = hasVariant_[index];
+    hasVariant_[index] = 1;
     variantPixels_[index] = std::move(replacement.pixels);
     variantWidths_[index] = replacement.width;
     variantHeights_[index] = replacement.height;
     if (!rebuildAndUpload()) {
+        hasVariant_[index] = previousFlag;
         variantPixels_[index] = std::move(previousPixels);
         variantWidths_[index] = previousWidth;
         variantHeights_[index] = previousHeight;
         return false;
     }
-    hasVariant_[index] = 1;
     return true;
 }
 
@@ -452,19 +382,33 @@ void RigAtlas2D::setActiveFacing(int facing) {
     if (facing < 0 || facing >= layout_.facingCount) {
         return;
     }
-    if (activeFacing_ == facing) {
-        return;
-    }
-    const int previous = activeFacing_;
     activeFacing_ = facing;
-    // Headless-safe: without a context this records the request and
-    // rebuildAndUpload declines, and the first upload picks it up.
-    // No-op swap skip: neither side owns directional art, so the composited
-    // pixels are byte-identical to what is already uploaded.
-    if (!facingHasVariants(previous) && !facingHasVariants(facing)) {
-        return;
+    if (texture_.valid()) {
+        restoreTexture();
     }
-    rebuildAndUpload();
+}
+
+bool RigAtlas2D::restoreTexture() {
+    if (!uploadAllowed()) {
+        return false;
+    }
+    if (!texture_.valid()) {
+        return rebuildAndUpload();
+    }
+    if (activeFacing_ == uploadedFacing_) {
+        return true;
+    }
+    std::vector<int> changed;
+    for (int slot = 0; slot < layout_.slotCount; ++slot) {
+        if (effectiveVariantIndex(slot, uploadedFacing_) != effectiveVariantIndex(slot, activeFacing_)) {
+            changed.push_back(slot);
+        }
+    }
+    if (!uploadSlots(changed.data(), changed.size())) {
+        return rebuildAndUpload();
+    }
+    uploadedFacing_ = activeFacing_;
+    return true;
 }
 
 bool RigAtlas2D::slotIsExternal(int slot) const {
@@ -485,47 +429,35 @@ int RigAtlas2D::externalSlotCount() const {
 }
 
 bool RigAtlas2D::rebuildAndUpload() {
-    if (!uploadAllowed() || atlasPixels_.empty()) {
+    if (!uploadAllowed() || !layout_.valid()) {
         return false;
     }
+    if (atlasPixels_.empty() && fullPainter_) {
+        atlasPixels_ = fullPainter_();
+    }
+    const auto expectedBytes = static_cast<std::size_t>(layout_.atlasSize) * layout_.atlasSize * 4;
+    if (atlasPixels_.size() < expectedBytes) {
+        return false;
+    }
+
     std::vector<unsigned char> composited = atlasPixels_;
     for (int slot = 0; slot < layout_.slotCount; ++slot) {
-        const std::size_t index = static_cast<std::size_t>(slot);
-        if (!external_[index]) {
-            continue;
+        if (external_[static_cast<std::size_t>(slot)] || effectiveVariantIndex(slot, activeFacing_) >= 0) {
+            auto* target = composited.data()
+                + (static_cast<std::size_t>(slotOriginY(slot)) * layout_.atlasSize + slotOriginX(slot)) * 4;
+            composeSlot(slot, target, layout_.atlasSize);
         }
-        rigAtlasCompositeCell(
-            composited,
-            layout_,
-            slot,
-            externalPixels_[index],
-            externalWidths_[index],
-            externalHeights_[index]);
     }
-    // Directional variants replace their cell for the active facing: same
-    // cell, so the skin and its UVs never move and a missing variant is just
-    // the cell as it already stands.
-    for (int slot = 0; slot < layout_.slotCount; ++slot) {
-        const std::size_t index =
-            static_cast<std::size_t>(variantIndex(slot, activeFacing_));
-        if (!hasVariant_[index]) {
-            continue;
-        }
-        rigAtlasCompositeCell(
-            composited,
-            layout_,
-            slot,
-            variantPixels_[index],
-            variantWidths_[index],
-            variantHeights_[index]);
+    std::vector<unsigned char> cellMipPixels;
+    Texture2D next = Texture2D::loadCellPreservingFromPixels(composited, layout_.atlasSize,
+        layout_.atlasSize, layout_.grid, TextureQuality::High, -1, 4, &cellMipPixels);
+    if (!next.valid()) {
+        return false;
     }
-    texture_ = Texture2D::loadCellPreservingFromPixels(
-        composited,
-        layout_.atlasSize,
-        layout_.atlasSize,
-        layout_.grid,
-        TextureQuality::High);
-    return texture_.valid();
+    texture_ = std::move(next);
+    cellMipPixels_ = std::move(cellMipPixels);
+    uploadedFacing_ = activeFacing_;
+    return true;
 }
 
 }  // namespace uniscope::d2

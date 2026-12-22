@@ -11,6 +11,7 @@
 #include "uniscope/d2/Types.h"
 
 #include "GlCompat.h"
+#include "uniscope/d2/GlResourceContext.h"
 
 #include <type_traits>
 #include <vector>
@@ -102,13 +103,14 @@ public:
             static_cast<uniscope::d2::TextureQuality>(static_cast<int>(quality)));
     }
 
-    bool valid() const { return textureId_ != 0; }
-    GLuint id() const { return textureId_; }
+    bool valid() const { return id() != 0; }
+    GLuint id() const { return resourceContext_.matches() ? textureId_ : 0; }
     int width() const { return width_; }
     int height() const { return height_; }
     int layers() const { return layers_; }
 
 private:
+    GlResourceContext resourceContext_;
     GLuint textureId_ = 0;
     int width_ = 0;
     int height_ = 0;

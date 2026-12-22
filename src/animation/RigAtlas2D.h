@@ -93,11 +93,14 @@ public:
     void setUploadGate(Gate gate);
     // Which (slot, facing) pairs may carry variants. Default: any in range.
     void setVariantGate(std::function<bool(int, int)> gate);
+    // An alternate facing to try once before falling back to the base cell.
+    void setVariantFallback(std::function<int(int)> fallback);
     // Leaves a slot's frame unregistered (a slot that has no art cell, such as
     // a separately-drawn shadow) and makes it unbindable.
     void skipFrame(int slot);
 
     bool valid() const { return texture_.valid(); }
+    bool restoreTexture();
     const Texture2D& texture() const { return texture_; }
     const UvRect* frame(int slot) const;
 
@@ -135,22 +138,26 @@ public:
 private:
     bool uploadAllowed() const { return uploadGate_ ? uploadGate_() : true; }
     bool variantAllowed(int slot, int facing) const;
-    bool facingHasVariants(int facing) const;
     bool rebuildAndUpload();
+    bool uploadSlots(const int* slots, std::size_t count);
+    void composeSlot(int slot, unsigned char* target, int stride) const;
     void clearBindings();
     int slotOriginX(int slot) const;
     int slotOriginY(int slot) const;
     int variantIndex(int slot, int facing) const;
+    int effectiveVariantIndex(int slot, int facing) const;
 
     RigAtlasLayout2D layout_;
     FullPainter fullPainter_;
     CellPainter cellPainter_;
     Gate uploadGate_;
     std::function<bool(int, int)> variantGate_;
+    std::function<int(int)> variantFallback_;
     std::vector<char> skipFrame_;
     std::vector<UvRect> frames_;
     Texture2D texture_;
     std::vector<unsigned char> atlasPixels_;
+    std::vector<unsigned char> cellMipPixels_;
     std::vector<char> external_;
     std::vector<std::vector<unsigned char>> externalPixels_;
     std::vector<int> externalWidths_;
@@ -160,6 +167,7 @@ private:
     std::vector<int> variantHeights_;
     std::vector<char> hasVariant_;
     int activeFacing_ = 0;
+    int uploadedFacing_ = 0;
 };
 
 }  // namespace uniscope::d2

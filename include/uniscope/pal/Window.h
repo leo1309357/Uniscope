@@ -12,6 +12,7 @@
 #include "Platform.h"
 
 #include <string>
+#include <vector>
 
 namespace uniscope::pal {
 
@@ -54,6 +55,18 @@ struct WindowDesc {
     std::string iconPath;
 };
 
+// Snapshot of a physical gamepad. Desktop reads the first connected controller;
+// backends without gamepad support return a default (disconnected) snapshot.
+// The sticks are normalised: x grows right, y grows up, each in [-1, 1].
+struct GamepadState {
+    bool connected = false;
+    bool buttonSouth = false;
+    bool leftBumper = false;
+    bool rightBumper = false;
+    float leftStickX = 0.0f;
+    float leftStickY = 0.0f;
+};
+
 // 文本输入：IME 组合态。没有 IME 的后端返回 nullptr。
 class ITextInput {
 public:
@@ -80,6 +93,12 @@ public:
     virtual void beginInputFrame() = 0;
     virtual void clearFrameEdges() = 0;
     virtual bool isKeyPressed(int key) const = 0;
+    // Physical key-downs in event order, without repeats. Valid until clearFrameEdges().
+    virtual const std::vector<int>& keyPresses() const = 0;
+    virtual bool isGamepadAPressed() const = 0;
+    // Physical controller state (left stick for panning, LB/RB for zooming on
+    // the fullscreen map). Default: no controller.
+    virtual GamepadState gamepadState() const { return {}; }
     virtual const PointerState& pointer() const = 0;
     virtual int touchContactCount() const = 0;
     virtual const TouchContact* touchContacts() const = 0;

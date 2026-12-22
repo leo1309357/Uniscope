@@ -13,8 +13,10 @@
 #include "Texture2D.h"
 #include "UvRect.h"
 
+#include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace uniscope::d2 {
@@ -27,13 +29,13 @@ struct SdfGlyph {
     float height = 0.0f;
     float advance = 0.0f;
     bool valid = false;
+    std::size_t page = 0;
 };
 
 // What a bake asked for and what it got.
 //
 // The missing list is the point of the whole exercise. A codepoint that was
-// asked for and did not fit the atlas renders as a blank, and a content
-// author needs to hear that in a log rather than see a blank glyph on screen.
+// asked for and did not fit the pre-baked atlas can still be added on demand.
 struct SdfFontLoadReport {
     int requested = 0;
     int baked = 0;
@@ -42,11 +44,16 @@ struct SdfFontLoadReport {
 
 class SdfFont {
 public:
+    // Called between CPU rasterization jobs and before the GPU upload.
+    // Returning false cancels the bake. The callback must not use this font.
+    using BakeCheckpoint = std::function<bool()>;
+
     static constexpr float kLetterSpacing = 1.25f;
     static constexpr float kLegacyLineHeight = 7.0f;
     static constexpr float kLegacyGlyphWidth = 5.0f;
     static constexpr float kLegacyAscentRatio = 6.0f / 7.0f;
     static constexpr float kBakePixelHeight = 48.0f;
+    static constexpr float kSdfEdge = 180.0f / 255.0f;
 
     static float estimatedLineHeight(float scale);
     static float estimatedUiTextWidth(const std::string& text, float uiScale);
@@ -81,7 +88,8 @@ public:
         const std::string& path,
         bool cjk,
         const std::vector<std::string>* codepointTexts,
-        SdfFontLoadReport* report = nullptr);
+        SdfFontLoadReport* report = nullptr,
+        const BakeCheckpoint& checkpoint = {});
     bool loadFromPath(
         const std::string& id,
         const std::string& path,
@@ -91,10 +99,13 @@ public:
         return loadFromPath(id, path, cjk, &codepointTexts, report);
     }
 
-    // Whether the codepoint is baked. A codepoint that is not baked renders
-    // as the fallback (a blank), so this is the question a content pipeline
-    // asks before it trusts its text.
     bool hasGlyph(uint32_t codepoint) const;
+    bool hasGlyphs() const { return !glyphs_.empty(); }
+    void setRuntimeSource(const std::string& path, bool cjk);
+    bool ensureGlyph(uint32_t codepoint);
+
+    void releaseTexture();
+    bool restoreTexture();
 
     bool valid() const { return valid_; }
     FontFamily family() const { return family_; }
@@ -102,17 +113,25 @@ public:
     // loaded by Family.
     const std::string& id() const { return id_; }
 
-    const Texture2D& texture() const { return atlas_; }
+    const Texture2D& texture(std::size_t page = 0) const;
 
     float ascentBake() const { return ascentBake_; }
     float lineHeightBake() const { return lineHeightBake_; }
-    float sdfEdge() const { return sdfEdge_; }
     float letterSpacing() const { return monospace_ ? 1.0f : kLetterSpacing; }
 
     const SdfGlyph& glyph(uint32_t codepoint) const;
+    float kerning(uint32_t left, uint32_t right) const;
     float measureString(const std::string& text, float scale) const;
 
 private:
+    struct RuntimePage {
+        Texture2D texture;
+        std::vector<unsigned char> pixels;
+        int x = 0;
+        int y = 0;
+        int rowHeight = 0;
+    };
+
     bool loadFontBytes(
         FontFamily family,
         const std::string& path,
@@ -123,19 +142,30 @@ private:
         const std::string& id,
         const std::string& path,
         const std::vector<std::string>* codepointTexts,
-        SdfFontLoadReport* report);
+        SdfFontLoadReport* report,
+        const BakeCheckpoint& checkpoint = {});
+    bool replaceFromSource(
+        FontFamily family, const std::string& id, const std::string& path,
+        const std::vector<std::string>* codepointTexts, SdfFontLoadReport* report,
+        const BakeCheckpoint& checkpoint = {});
     bool buildAtlas(
         const std::vector<unsigned char>& fontBytes,
         FontFamily family,
         const std::vector<std::string>* codepointTexts,
-        std::vector<uint32_t>* missingCodepoints);
+        std::vector<uint32_t>* missingCodepoints,
+        const BakeCheckpoint& checkpoint);
 
     Texture2D atlas_;
+    std::vector<unsigned char> atlasPixels_;
     std::unordered_map<uint32_t, SdfGlyph> glyphs_;
+    std::vector<RuntimePage> runtimePages_;
+    std::string runtimePath_;
+    std::vector<unsigned char> runtimeFontBytes_;
+    std::unordered_set<uint32_t> unsupportedGlyphs_;
+    std::unordered_map<uint32_t, float> kerningPairs_;
     SdfGlyph fallbackGlyph_{};
     float ascentBake_ = 40.0f;
     float lineHeightBake_ = kBakePixelHeight;
-    float sdfEdge_ = 180.0f / 255.0f;
     bool monospace_ = false;
     bool valid_ = false;
     FontFamily family_ = FontFamily::Default;

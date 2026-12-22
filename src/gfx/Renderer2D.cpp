@@ -27,6 +27,7 @@ namespace uniscope::d2 {
 
 namespace {
 constexpr float kMinimumReadableScale = 0.006f;
+constexpr std::uint16_t kQuadIndices[] = {0, 1, 2, 0, 2, 3};
 
 void logBatchInitFailure(const char* stage, const std::exception& error) {
     UNISCOPE_D2_LOG_ERROR("Renderer2D: %s failed: %s\n", stage, error.what());
@@ -55,28 +56,80 @@ Renderer2D::Renderer2D() {
     restoreDeviceResources();
 }
 
+RenderMetrics::Work& Renderer2D::renderWork(RenderWork work) {
+    return renderMetrics_.work[static_cast<std::size_t>(work)];
+}
+
+void Renderer2D::drawTriangles(RenderWork work, GLsizei vertices) {
+    glDrawArrays(GL_TRIANGLES, 0, vertices);
+    recordDraw(work, vertices);
+}
+
+void Renderer2D::recordDraw(RenderWork work, GLsizei vertices) {
+    ++renderMetrics_.drawCalls;
+    RenderMetrics::Work& metrics = renderWork(work);
+    ++metrics.draws;
+    metrics.verticesSubmitted += static_cast<std::uint64_t>(vertices);
+}
+
+void Renderer2D::uploadVertexData(RenderWork work, GLsizeiptr bytes, const void* data) {
+    glBufferData(GL_ARRAY_BUFFER, bytes, data, GL_DYNAMIC_DRAW);
+    renderWork(work).bufferUploadBytes += static_cast<std::uint64_t>(bytes);
+}
+
+void Renderer2D::updateVertexData(RenderWork work, GLsizeiptr bytes, const void* data) {
+    glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, data);
+    renderWork(work).bufferUploadBytes += static_cast<std::uint64_t>(bytes);
+}
+
+bool Renderer2D::createTarget(RenderWork work, RenderTarget& target, int width, int height, int samples) {
+    RenderMetrics::Work& metrics = renderWork(work);
+    ++metrics.targetCreateAttempts;
+    const bool created = target.create(width, height, RenderTargetFormat::Rgba8, samples);
+    metrics.targetCreates += created;
+    return created;
+}
+
+void Renderer2D::bindTarget(RenderWork work, const RenderTarget& target) {
+    target.bindForDrawing();
+    ++renderWork(work).framebufferBinds;
+}
+
 void Renderer2D::releaseDeviceResources() {
-    flushSpriteBatch();
-    flushRectBatch();
-    flushSdfTextBatch();
-    faces_.clear();
-    sdfBatchFont_ = nullptr;
+    if (deviceContext_.canDelete()) {
+        flushSpriteBatch();
+        flushRectBatch();
+        flushSdfTextBatch();
+    }
+    for (const auto& face : faces_) {
+        face->font.releaseTexture();
+    }
+    sdfBatchAtlasCount_ = 0;
     squareVbo_.reset();
     squareVao_.reset();
     texturedVbo_.reset();
     texturedVao_.reset();
     batchVbo_.reset();
+    shadowElementBuffer_.reset();
+    rectStream_ = {};
+    sdfStream_ = {};
+    quadElementBuffer_.reset();
     batchVao_.reset();
 
 
     spriteBatch_.clear();
+    shadowIndices_.clear();
     rectBatch_.clear();
+    sdfTextBatch_.clear();
     batchActive_ = false;
     rectBatchActive_ = false;
-    batchBufferBytes_ = 0;
+    sdfBatchActive_ = false;
+    sdfFlushSuspended_ = false;
     batchTextureId_ = 0;
     backdropCaptured_ = false;
     dynamicTarget_.destroy();
+    dynamicTargetRequest_ = {};
+    upscaleUnavailable_ = false;
     dynamicSceneActive_ = false;
     releaseShadowBuffers();
     polygonShadowVao_.reset();
@@ -92,12 +145,15 @@ void Renderer2D::releaseDeviceResources() {
     // restore even if a caller sets a caster set before the next beginFrame().
     triangulatedCasters_ = nullptr;
     triangulatedContactCasters_ = nullptr;
-    // The masks are keyed by GL id, and every id in this map dies with the
-    // context. Keeping them would let a recycled id point a building at another
-    // building's materials the moment one is re-uploaded.
     spriteMaterialMasks_.clear();
+    spriteNormalTexture_ = nullptr;
+    spriteDetailTexture_ = nullptr;
+    buildingTextureArray_ = nullptr;
+    edgeStyleTableDirty_ = true;
     if (backdropTextureId_ != 0) {
-        glDeleteTextures(1, &backdropTextureId_);
+        if (deviceContext_.canDelete()) {
+            glDeleteTextures(1, &backdropTextureId_);
+        }
         backdropTextureId_ = 0;
         backdropTextureWidth_ = 0;
         backdropTextureHeight_ = 0;
@@ -106,6 +162,13 @@ void Renderer2D::releaseDeviceResources() {
 }
 
 void Renderer2D::restoreDeviceResources() {
+    if (!hasCurrentGlContext()) {
+        return;
+    }
+    if (!deviceContext_.matches()) {
+        releaseDeviceResources();
+        deviceContext_ = GlResourceContext{};
+    }
     if (!hasDeviceResources()) {
         try {
             shaders_.program(ShaderId::Rect2D);
@@ -126,22 +189,28 @@ void Renderer2D::restoreDeviceResources() {
     if (!hasRectBatch() || !hasSdfTextBatch()) {
         batchVao_.reset();
         batchVbo_.reset();
+        shadowElementBuffer_.reset();
+        rectStream_ = {};
+        sdfStream_ = {};
+        quadElementBuffer_.reset();
         spriteBatch_.clear();
+        shadowIndices_.clear();
         rectBatch_.clear();
         sdfTextBatch_.clear();
         batchTextureId_ = 0;
-        batchBufferBytes_ = 0;
         batchActive_ = false;
         rectBatchActive_ = false;
         sdfBatchActive_ = false;
 
         if (tryInitializeBatchResources(shaders_, batchVao_, batchVbo_)) {
+            shadowElementBuffer_ = std::make_unique<VertexBuffer>();
             initializeBatchMesh();
+            initializeCompactQuadStreams();
             // World frames regularly exceed a few thousand verts (tiles plus
             // entities plus shadow doubles); reserving the full store skips
             // the warmup realloc churn. Rect/SDF traffic stays small, so
             // those keep their modest reserves.
-            spriteBatch_.reserve(kMaxBatchVertices);
+            spriteBatch_.reserve(kMaxCompactVertices);
             rectBatch_.reserve(8192);
             sdfTextBatch_.reserve(4096);
         }
@@ -153,6 +222,12 @@ void Renderer2D::restoreDeviceResources() {
         initializePolygonShadowMesh();
     }
 
+    // Re-upload the content-driven atlases before the lazy UI font loader runs.
+    for (const auto& face : faces_) {
+        if (face->font.hasGlyphs() && !face->font.valid() && !face->font.restoreTexture()) {
+            UNISCOPE_D2_LOG_ERROR("Renderer2D: failed to restore font '%s'\n", face->id.c_str());
+        }
+    }
     if (!hasAnySdfFont()) {
         initializeSdfFont();
     }
@@ -187,7 +262,7 @@ void Renderer2D::ensureFontFaces() {
 }
 
 void Renderer2D::initializeSdfFont() {
-    sdfBatchFont_ = nullptr;
+    sdfBatchAtlasCount_ = 0;
     if (hasAnySdfFont()) {
         return;
     }
@@ -331,7 +406,11 @@ bool Renderer2D::loadFontManifest() {
 bool Renderer2D::bakeFace(
     const FontFace& face,
     const std::vector<std::string>& texts,
-    bool contentDriven) {
+    bool contentDriven,
+    const SdfFont::BakeCheckpoint& checkpoint) {
+    if (checkpoint && !checkpoint()) {
+        return false;
+    }
     std::string path;
     if (!resolveFontPath(face, &path)) {
         UNISCOPE_D2_LOG_ERROR(
@@ -348,21 +427,21 @@ bool Renderer2D::bakeFace(
     loaded->order = face.order;
     loaded->contentDriven = contentDriven;
     const bool baked = loaded->font.loadFromPath(
-        face.id, path, face.script != FontScript::Latin, contentDriven ? &texts : nullptr, nullptr);
+        face.id, path, face.script != FontScript::Latin, contentDriven ? &texts : nullptr, nullptr,
+        checkpoint);
     if (!baked) {
         return false;
     }
 
     for (std::unique_ptr<LoadedFace>& existing : faces_) {
         if (existing->id == loaded->id) {
+            flushSdfTextBatch(BatchBreak::Font);
             existing = std::move(loaded);
-            sdfBatchFont_ = nullptr;
             ++fontEpoch_;
             return true;
         }
     }
     faces_.push_back(std::move(loaded));
-    sdfBatchFont_ = nullptr;
     ++fontEpoch_;
     return true;
 }
@@ -383,7 +462,8 @@ std::vector<std::string> Renderer2D::bakeFaces(
     FontScript script,
     FontRole role,
     const std::vector<std::string>& codepointTexts,
-    std::vector<SdfFontLoadReport>* reports) {
+    std::vector<SdfFontLoadReport>* reports,
+    const SdfFont::BakeCheckpoint& checkpoint) {
     std::vector<std::string> baked;
     if (reports != nullptr) {
         reports->clear();
@@ -439,7 +519,7 @@ std::vector<std::string> Renderer2D::bakeFaces(
             texts.push_back(encodeUtf8(codepoint));
         }
 
-        if (!bakeFace(*face, texts, contentDriven)) {
+        if (!bakeFace(*face, texts, contentDriven, checkpoint)) {
             if (reports != nullptr) {
                 reports->push_back(SdfFontLoadReport{});
             }
@@ -496,26 +576,31 @@ std::vector<std::string> Renderer2D::bakeFaces(
 bool Renderer2D::bakeAllScripts(
     const std::vector<std::string>& latinTexts,
     const std::vector<std::string>& chineseTexts,
-    const std::vector<std::string>& japaneseTexts) {
+    const std::vector<std::string>& japaneseTexts,
+    const SdfFont::BakeCheckpoint& checkpoint) {
     if (!hasDeviceResources()) {
         return false;
     }
     bool any = false;
-    any = !bakeFaces(FontScript::Latin, FontRole::Body, latinTexts, nullptr).empty() || any;
-    any = !bakeFaces(FontScript::Chinese, FontRole::Body, chineseTexts, nullptr).empty() || any;
-    any = !bakeFaces(FontScript::Japanese, FontRole::Body, japaneseTexts, nullptr).empty() || any;
+    any = !bakeFaces(FontScript::Latin, FontRole::Body, latinTexts, nullptr, checkpoint).empty() || any;
+    any = !bakeFaces(FontScript::Chinese, FontRole::Body, chineseTexts, nullptr, checkpoint).empty() || any;
+    any = !bakeFaces(FontScript::Japanese, FontRole::Body, japaneseTexts, nullptr, checkpoint).empty() || any;
 
     // Faces the manifest marked eager are baked even though no chain asked for
     // them: the author spends the atlas and the bake time up front so that a
     // role (a display weight, an italic) is ready the moment a screen asks.
     for (const FontFace& face : FontRegistry::instance().faces()) {
-        if (!face.eager || loadedFace(face.id) != nullptr) {
+        if (!face.eager) {
+            continue;
+        }
+        const LoadedFace* loaded = loadedFace(face.id);
+        if (loaded != nullptr && loaded->font.texture().valid()) {
             continue;
         }
         const std::vector<std::string>& texts = face.script == FontScript::Chinese
             ? chineseTexts
             : (face.script == FontScript::Japanese ? japaneseTexts : latinTexts);
-        any = bakeFace(face, texts, !texts.empty()) || any;
+        any = bakeFace(face, texts, !texts.empty(), checkpoint) || any;
     }
     return any;
 }
@@ -593,7 +678,8 @@ bool Renderer2D::faceIsContentDriven(FontScript script) const {
 }
 
 std::size_t Renderer2D::bakedFaceCount() const {
-    return faces_.size();
+    return static_cast<std::size_t>(std::count_if(faces_.begin(), faces_.end(),
+        [](const auto& face) { return face->font.valid(); }));
 }
 
 std::vector<std::string> Renderer2D::bakedFaceIds() const {
@@ -661,7 +747,23 @@ bool Renderer2D::hasAnySdfFont() const {
     return false;
 }
 
-const SdfFont& Renderer2D::fontForCodepoint(std::uint32_t codepoint) const {
+bool Renderer2D::prepareBodyGlyph(FontScript script, std::uint32_t codepoint) {
+    if (!hasSdfTextBatch()) {
+        return false;
+    }
+    for (const auto& face : faces_) {
+        if (face->script == script && face->font.valid() && face->font.hasGlyph(codepoint)) {
+            return true;
+        }
+    }
+    if (loadRuntimeGlyphInChain(codepoint, script, FontRole::Body) == nullptr) {
+        return false;
+    }
+    ++fontEpoch_;
+    return true;
+}
+
+const SdfFont& Renderer2D::fontForCodepoint(std::uint32_t codepoint, FontRole role) const {
     if (faces_.empty()) {
         const_cast<Renderer2D*>(this)->initializeSdfFont();
     }
@@ -687,12 +789,32 @@ const SdfFont& Renderer2D::fontForCodepoint(std::uint32_t codepoint) const {
         return best;
     };
 
-    if (textScript_ != FontScript::Latin) {
-        if (const SdfFont* face = firstWithGlyph(textScript_, textRole_)) {
+    if (role != FontRole::Body) {
+        if (const SdfFont* face = firstWithGlyph(textScript_, role)) {
             return *face;
         }
-        if (textRole_ != FontRole::Body) {
-            if (const SdfFont* face = firstWithGlyph(textScript_, FontRole::Body)) {
+        // A requested role may only have runtime pages. Try that face
+        // before handing its text to a pre-baked body atlas.
+        const auto manifestRole = FontRegistry::instance().chain(textScript_, role);
+        if (!manifestRole.empty() && manifestRole.front()->role == role && hasSdfTextBatch()) {
+            auto* self = const_cast<Renderer2D*>(this);
+            if (const SdfFont* face = self->loadRuntimeGlyphInChain(codepoint, textScript_, role)) {
+                ++self->fontEpoch_;
+                return *face;
+            }
+        }
+    }
+
+    if (textScript_ != FontScript::Latin) {
+        if (const SdfFont* face = firstWithGlyph(textScript_, FontRole::Body)) {
+            return *face;
+        }
+        // The other CJK face can have a different regional form for the
+        // same codepoint. Let the active family supply it before borrowing.
+        if (hasSdfTextBatch()) {
+            auto* self = const_cast<Renderer2D*>(this);
+            if (const SdfFont* face = self->loadRuntimeGlyphInChain(codepoint, textScript_, FontRole::Body)) {
+                ++self->fontEpoch_;
                 return *face;
             }
         }
@@ -708,46 +830,20 @@ const SdfFont& Renderer2D::fontForCodepoint(std::uint32_t codepoint) const {
     // 2. Latin. An English label in a Chinese session is drawn by the Chinese
     //    face, because step 1 already claimed it; this is the fallback for
     //    scripts whose face lacks the glyph.
-    if (const SdfFont* face = firstWithGlyph(FontScript::Latin, textRole_)) {
+    if (const SdfFont* face = firstWithGlyph(FontScript::Latin, FontRole::Body)) {
         return *face;
-    }
-    if (textRole_ != FontRole::Body) {
-        if (const SdfFont* face = firstWithGlyph(FontScript::Latin, FontRole::Body)) {
-            return *face;
-        }
     }
 
     // 3. Any baked face that happens to have the glyph (a spare weight baked
     //    for a special screen, say), then the metric base.
     for (const std::unique_ptr<LoadedFace>& face : faces_) {
-        if (face->font.valid() && face->font.hasGlyph(codepoint)) {
+        if (face->role == FontRole::Body && face->font.valid() && face->font.hasGlyph(codepoint)) {
             return face->font;
         }
     }
 
-    // 4. Nothing baked holds it. Before any content load the only faces are the
-    //    Latin ones, and the options menu can still print 简体中文 / 日本語 -
-    //    so ask for the script's UI slice on demand (cheap: the UI strings, not
-    //    the thousand-glyph default). A Japanese session also needs the Chinese
-    //    face for a simplified name, hence the second pass.
-    if (codepoint >= 0x0300) {
-        Renderer2D* self = const_cast<Renderer2D*>(this);
-        const FontScript active =
-            textScript_ == FontScript::Latin ? FontScript::Chinese : textScript_;
-        self->ensureScriptFont(active, true);
-        for (const std::unique_ptr<LoadedFace>& face : faces_) {
-            if (face->font.valid() && face->font.hasGlyph(codepoint)) {
-                return face->font;
-            }
-        }
-        const FontScript alternate =
-            active == FontScript::Chinese ? FontScript::Japanese : FontScript::Chinese;
-        self->ensureScriptFont(alternate, true);
-        for (const std::unique_ptr<LoadedFace>& face : faces_) {
-            if (face->font.valid() && face->font.hasGlyph(codepoint)) {
-                return face->font;
-            }
-        }
+    if (const SdfFont* face = const_cast<Renderer2D*>(this)->loadRuntimeGlyph(codepoint)) {
+        return *face;
     }
 
     if (const SdfFont* metrics = metricsFont()) {
@@ -756,8 +852,70 @@ const SdfFont& Renderer2D::fontForCodepoint(std::uint32_t codepoint) const {
     return emptyFace();
 }
 
+const SdfFont* Renderer2D::loadRuntimeGlyphInChain(
+    std::uint32_t codepoint, FontScript script, FontRole role) {
+    if (FontRegistry::instance().empty()) {
+        for (const auto& face : faces_) {
+            if (face->script == script && face->role == role && face->font.ensureGlyph(codepoint)) {
+                return &face->font;
+            }
+        }
+        return nullptr;
+    }
+
+    for (const FontFace* registered : FontRegistry::instance().chain(script, role)) {
+        const auto existing = std::find_if(faces_.begin(), faces_.end(), [&](const auto& face) {
+            return face->id == registered->id;
+        });
+        if (existing != faces_.end()) {
+            if ((*existing)->font.ensureGlyph(codepoint)) {
+                return &(*existing)->font;
+            }
+            continue;
+        }
+
+        auto face = std::make_unique<LoadedFace>();
+        face->id = registered->id;
+        face->script = script;
+        face->role = role;
+        face->order = registered->order;
+        std::string path;
+        if (resolveFontPath(*registered, &path)) {
+            face->font.setRuntimeSource(path, script != FontScript::Latin);
+        }
+        const bool loaded = face->font.ensureGlyph(codepoint);
+        faces_.push_back(std::move(face));
+        if (loaded) {
+            return &faces_.back()->font;
+        }
+    }
+    return nullptr;
+}
+
+const SdfFont* Renderer2D::loadRuntimeGlyph(std::uint32_t codepoint) {
+    if (!hasSdfTextBatch()) {
+        return nullptr;
+    }
+    const FontScript scripts[] = {
+        FontScript::Latin,
+        FontScript::Chinese,
+        FontScript::Japanese,
+    };
+    for (const FontScript script : scripts) {
+        if (textScript_ != FontScript::Latin && script == textScript_) {
+            continue;
+        }
+        if (const SdfFont* font = loadRuntimeGlyphInChain(codepoint, script, FontRole::Body)) {
+            ++fontEpoch_;
+            return font;
+        }
+    }
+    return nullptr;
+}
+
 bool Renderer2D::hasDeviceResources() const {
-    return shaders_.has(ShaderId::Rect2D)
+    return deviceContext_.matches()
+        && shaders_.has(ShaderId::Rect2D)
         && shaders_.has(ShaderId::Textured2D)
         && squareVao_ != nullptr
         && squareVbo_ != nullptr
@@ -775,16 +933,16 @@ bool Renderer2D::hasSpriteBatch() const {
 bool Renderer2D::hasRectBatch() const {
     return hasDeviceResources()
         && shaders_.has(ShaderId::Rect2DBatch)
-        && batchVao_ != nullptr
-        && batchVbo_ != nullptr;
+        && rectStream_.vao != nullptr
+        && rectStream_.vbo != nullptr;
 }
 
 bool Renderer2D::hasSdfTextBatch() const {
     return hasDeviceResources()
         && hasAnySdfFont()
         && shaders_.has(ShaderId::SdfTextBatch)
-        && batchVao_ != nullptr
-        && batchVbo_ != nullptr;
+        && sdfStream_.vao != nullptr
+        && sdfStream_.vbo != nullptr;
 }
 
 void Renderer2D::setEffectQuality(float quality01) {
@@ -798,7 +956,7 @@ void Renderer2D::setQualityPreset(TextureQuality quality) {
 }
 
 void Renderer2D::setSceneMultisample(int samples) {
-    sceneSamples_ = std::max(0, samples);
+    sceneSamples_ = samples > 1 ? samples : 0;
 }
 
 void Renderer2D::setShaderTime(float seconds) {
@@ -828,15 +986,24 @@ void Renderer2D::setAmbientLight(float red, float green, float blue, float inten
     ambientIntensity_ = intensity;
 }
 
+void Renderer2D::setCharacterKeyLight(float elevation, float intensity) {
+    characterLightElevation_ = std::clamp(elevation, 0.0f, 1.0f);
+    characterLightIntensity_ = std::clamp(intensity, 0.0f, 1.0f);
+}
+
 void Renderer2D::setDaylightFactor(float daylight01) {
     daylightFactor_ = std::clamp(daylight01, 0.0f, 1.0f);
 }
 
 void Renderer2D::registerSpriteMaterialMask(const Texture2D* albedo, const Texture2D* mask) {
-    if (albedo == nullptr || !albedo->valid() || mask == nullptr || !mask->valid()) {
+    if (albedo == nullptr || !albedo->valid()) {
         return;
     }
-    spriteMaterialMasks_[albedo->id()] = mask;
+    if (mask != nullptr && mask->valid()) {
+        spriteMaterialMasks_[albedo->id()] = mask;
+    } else {
+        spriteMaterialMasks_.erase(albedo->id());
+    }
 }
 
 void Renderer2D::setShadowEnabled(bool enabled) {
@@ -903,6 +1070,13 @@ void Renderer2D::setFogWorldScale(float viewportPerWorldX, float viewportPerWorl
     fogWorldScaleY_ = std::max(viewportPerWorldY, 0.0001f);
 }
 
+void Renderer2D::setLocalFog(float centerX, float centerY, float halfWidth, float halfHeight,
+                           float feather, float strength) {
+    localFogBounds_ = {centerX, centerY, halfWidth, halfHeight};
+    localFogFeather_ = std::max(feather, 0.001f);
+    localFogStrength_ = std::clamp(strength, 0.0f, 1.0f);
+}
+
 void Renderer2D::setVignetteStrength(float strength01) {
     vignetteStrength_ = std::clamp(strength01, 0.0f, 1.0f);
 }
@@ -911,15 +1085,15 @@ void Renderer2D::setSpriteAdditive(bool additive) {
     if (spriteAdditive_ == additive) {
         return;
     }
-    flushSpriteBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Blend);
+    flushRectBatch(BatchBreak::Blend);
     spriteAdditive_ = additive;
 }
 
 void Renderer2D::setDynamicResolution(bool autoMode, float fixedScale, float minScale) {
     dynamicAuto_ = autoMode;
-    dynamicFixedScale_ = std::clamp(fixedScale, 0.25f, 1.0f);
-    dynamicMinScale_ = std::clamp(minScale, 0.25f, 1.0f);
+    dynamicFixedScale_ = std::isfinite(fixedScale) ? std::clamp(fixedScale, 0.25f, 1.0f) : 1.0f;
+    dynamicMinScale_ = std::isfinite(minScale) ? std::clamp(minScale, 0.25f, 1.0f) : 0.5f;
     if (!dynamicAuto_) {
         dynamicScale_ = dynamicFixedScale_;
     }
@@ -971,38 +1145,65 @@ void Renderer2D::updateDynamicResolution(float deltaSeconds) {
     }
 }
 
-bool Renderer2D::beginDynamicScene(int framebufferWidth, int framebufferHeight) {
+bool Renderer2D::ensureUpscaleShader() {
+    if (upscaleUnavailable_) {
+        return false;
+    }
+    if (!shaders_.has(ShaderId::Upscale)) {
+        try {
+            shaders_.program(ShaderId::Upscale);
+        } catch (const std::exception& error) {
+            logBatchInitFailure("upscale shader", error);
+            upscaleUnavailable_ = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Renderer2D::beginDynamicScene(int framebufferWidth, int framebufferHeight, bool requireSceneTexture) {
     dynamicSceneActive_ = false;
     if (!hasDeviceResources() || framebufferWidth <= 0 || framebufferHeight <= 0) {
         return false;
     }
-    const float scale = dynamicAuto_ ? dynamicScale_ : dynamicFixedScale_;
-    dynamicScale_ = std::clamp(scale, dynamicMinScale_, 1.0f);
+    dynamicScale_ = dynamicAuto_
+        ? std::clamp(dynamicScale_, dynamicMinScale_, 1.0f)
+        : dynamicFixedScale_;
     // An offscreen pass is needed either because the world renders below native
     // resolution, or because MSAA samples the scene (the default framebuffer
     // carries its own samples, but this renderer's own target has to ask for
-    // them). At native resolution with no MSAA the world draws straight to the
-    // screen and no upscale pass runs.
-    const bool needsOffscreen = dynamicScale_ < 0.999f || sceneSamples_ > 1;
-    if (!needsOffscreen) {
+    // them), or because a post-process needs to sample the rendered world.
+    const bool scaled = dynamicScale_ < 0.999f;
+    if (!scaled && sceneSamples_ == 0 && !requireSceneTexture) {
+        dynamicTarget_.destroy();
+        dynamicTargetRequest_ = {};
         return false;
     }
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
-    const int targetW = std::max(2, static_cast<int>(framebufferWidth * dynamicScale_));
-    const int targetH = std::max(2, static_cast<int>(framebufferHeight * dynamicScale_));
-    if (!dynamicTarget_.valid()
-        || dynamicTarget_.width() != targetW
-        || dynamicTarget_.height() != targetH
-        || dynamicTarget_.samples() != sceneSamples_) {
-        if (!dynamicTarget_.create(targetW, targetH, RenderTargetFormat::Rgba8, sceneSamples_)) {
-            return false;
+    if (!ensureUpscaleShader()) {
+        return false;
+    }
+    const int targetW = std::max(1, static_cast<int>(framebufferWidth * dynamicScale_));
+    const int targetH = std::max(1, static_cast<int>(framebufferHeight * dynamicScale_));
+    const DynamicTargetRequest request{targetW, targetH, sceneSamples_, scaled};
+    const bool targetChanged = !(request == dynamicTargetRequest_);
+    if (!targetChanged && !dynamicTarget_.valid()) {
+        return false;
+    }
+    flushSpriteBatch(BatchBreak::Target);
+    flushSdfTextBatch(BatchBreak::Target);
+    flushRectBatch(BatchBreak::Target);
+    if (targetChanged) {
+        dynamicTargetRequest_ = request;
+        if (!createTarget(RenderWork::ScenePresent, dynamicTarget_, targetW, targetH, sceneSamples_)) {
+            if (!scaled || sceneSamples_ == 0
+                || !createTarget(RenderWork::ScenePresent, dynamicTarget_, targetW, targetH)) {
+                return false;
+            }
         }
     }
     dynamicScreenWidth_ = framebufferWidth;
     dynamicScreenHeight_ = framebufferHeight;
-    dynamicTarget_.bind();
+    bindTarget(RenderWork::ScenePresent, dynamicTarget_);
     noteRenderTargetChanged();
     glClearColor(0.022f, 0.018f, 0.012f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -1010,63 +1211,133 @@ bool Renderer2D::beginDynamicScene(int framebufferWidth, int framebufferHeight) 
     return true;
 }
 
-void Renderer2D::endDynamicSceneAndPresent(float sharpness) {
+void Renderer2D::endDynamicSceneAndPresent(float sharpness, const SceneTemperatureEffects& temperature) {
     if (!dynamicSceneActive_ || !dynamicTarget_.valid()) {
         dynamicSceneActive_ = false;
         return;
     }
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Target);
+    flushSdfTextBatch(BatchBreak::Target);
+    flushRectBatch(BatchBreak::Target);
     // MSAA: copy the multisampled draw surface into the resolve texture the
     // upscale shader samples. Single-sampled targets make this a no-op.
+    if (dynamicTarget_.samples() > 1) {
+        RenderMetrics::Work& work = renderWork(RenderWork::ScenePresent);
+        work.framebufferBinds += 4;
+        ++work.blits;
+    }
     dynamicTarget_.resolve();
+    ++renderWork(RenderWork::ScenePresent).framebufferBinds;
     dynamicTarget_.unbind(dynamicScreenWidth_, dynamicScreenHeight_);
     noteRenderTargetChanged();
     dynamicSceneActive_ = false;
     if (!hasDeviceResources()) {
         return;
     }
-    ShaderProgram* shader = nullptr;
-    try {
-        shader = &shaders_.program(ShaderId::Upscale);
-    } catch (const std::exception& error) {
-        logBatchInitFailure("upscale shader", error);
-        return;
-    }
-    // Fullscreen textured quad in NDC; the scene texture's own texel (0,0) is
-    // the bottom-left of the rendered image, so identity UVs need no flip.
-    const float vertices[] = {
-        -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
-         1.0f, -1.0f, 0.0f, 1.0f, 0.0f,
-         1.0f,  1.0f, 0.0f, 1.0f, 1.0f,
+    const bool reconstruct = dynamicTargetRequest_.scaled || dynamicTargetRequest_.samples > 0;
+    presentColorTarget(dynamicTarget_, reconstruct ? sharpness : 0.0f,
+        reconstruct && qualityPreset(qualityTier_).bicubicUpscale, 1.0f, 1.0f, temperature);
+}
 
-        -1.0f, -1.0f, 0.0f, 0.0f, 0.0f,
-         1.0f,  1.0f, 0.0f, 1.0f, 1.0f,
-        -1.0f,  1.0f, 0.0f, 0.0f, 1.0f,
+bool Renderer2D::captureFrame(RenderTarget& target, int width, int height) {
+    if (!hasDeviceResources() || width <= 0 || height <= 0 || !ensureUpscaleShader()) {
+        return false;
+    }
+    flushSpriteBatch(BatchBreak::Target);
+    flushSdfTextBatch(BatchBreak::Target);
+    flushRectBatch(BatchBreak::Target);
+
+    GLint drawFbo = 0;
+    GLint readFbo = 0;
+    GLint viewport[4]{};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    // A stale GL error from an unrelated draw does not invalidate this copy.
+    for (int drain = 0; drain < 16 && glGetError() != GL_NO_ERROR; ++drain) {
+    }
+    const bool allocated = (target.valid() && target.width() == width && target.height() == height)
+        || createTarget(RenderWork::FrameCapture, target, width, height);
+    if (allocated) {
+        bindTarget(RenderWork::FrameCapture, target);
+        ++renderWork(RenderWork::FrameCapture).framebufferBinds;
+        ++renderWork(RenderWork::FrameCapture).blits;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+        const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+        if (scissor) {
+            glDisable(GL_SCISSOR_TEST);
+        }
+        // A blit also resolves a multisampled source at native size.
+        glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (scissor) {
+            glEnable(GL_SCISSOR_TEST);
+        }
+    }
+    const bool captured = allocated && glGetError() == GL_NO_ERROR;
+    renderWork(RenderWork::FrameCapture).framebufferBinds += 2;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(readFbo));
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    noteRenderTargetChanged();
+    if (!captured) {
+        target.destroy();
+    }
+    return captured;
+}
+
+bool Renderer2D::presentFrozenFrame(const RenderTarget& target, int width, int height) {
+    if (!target.valid() || !hasDeviceResources() || width <= 0 || height <= 0
+        || !ensureUpscaleShader()) {
+        return false;
+    }
+    // Keep the original proportions if the window changes while paused.
+    const float aspectRatio = (static_cast<float>(target.width()) / target.height())
+        / (static_cast<float>(width) / height);
+    presentColorTarget(target, 0.0f, false, std::min(aspectRatio, 1.0f), std::min(1.0f / aspectRatio, 1.0f));
+    return true;
+}
+
+void Renderer2D::presentColorTarget(const RenderTarget& target, float sharpness, bool bicubic,
+    float halfWidth, float halfHeight, const SceneTemperatureEffects& temperature) {
+    ShaderProgram& shader = shaders_.program(ShaderId::Upscale);
+    // Screen-space textured quad. A framebuffer texture starts at bottom-left.
+    const float vertices[] = {
+        -halfWidth, -halfHeight, 0.0f, 0.0f, 0.0f,
+         halfWidth, -halfHeight, 0.0f, 1.0f, 0.0f,
+         halfWidth,  halfHeight, 0.0f, 1.0f, 1.0f,
+
+        -halfWidth, -halfHeight, 0.0f, 0.0f, 0.0f,
+         halfWidth,  halfHeight, 0.0f, 1.0f, 1.0f,
+        -halfWidth,  halfHeight, 0.0f, 0.0f, 1.0f,
     };
 
     glDisable(GL_BLEND);
     glBindVertexArray(texturedVao_->id());
     glBindBuffer(GL_ARRAY_BUFFER, texturedVbo_->id());
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_DYNAMIC_DRAW);
+    uploadVertexData(RenderWork::ScenePresent, sizeof(vertices), vertices);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), reinterpret_cast<void*>(3 * sizeof(float)));
     glEnableVertexAttribArray(1);
 
-    shader->use();
-    shader->setInt("u_scene", 0);
-    shader->setVec2(
+    shader.use();
+    shader.setInt("u_scene", 0);
+    shader.setVec2(
         "u_texel",
-        1.0f / std::max(static_cast<float>(dynamicTarget_.width()), 1.0f),
-        1.0f / std::max(static_cast<float>(dynamicTarget_.height()), 1.0f));
-    shader->setFloat("u_sharpness", std::clamp(sharpness, 0.0f, 1.0f));
-    shader->setInt("u_bicubic", qualityPreset(qualityTier_).bicubicUpscale ? 1 : 0);
+        1.0f / static_cast<float>(target.width()),
+        1.0f / static_cast<float>(target.height()));
+    shader.setFloat("u_sharpness", std::clamp(sharpness, 0.0f, 1.0f));
+    shader.setInt("u_bicubic", bicubic ? 1 : 0);
+    // Also reset the strengths on plain presentations, including frozen frames.
+    shader.setVec2("u_temperature", std::clamp(temperature.cold, 0.0f, 1.0f),
+        std::clamp(temperature.heat, 0.0f, 1.0f));
+    if (temperature.active()) {
+        shader.setFloat("u_temperatureTime", temperature.seconds);
+    }
 
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, dynamicTarget_.colorTexture().id);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindTexture(GL_TEXTURE_2D, target.colorTexture().id);
+    drawTriangles(RenderWork::ScenePresent, 6);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray(0);
 }
@@ -1112,7 +1383,7 @@ bool Renderer2D::enqueueBuildingArraySprite(
 
     const unsigned int textureId = buildingTextureArray_->id();
     if (batchTextureId_ != 0 && batchTextureId_ != textureId) {
-        flushSpriteBatch();
+        flushSpriteBatch(BatchBreak::Texture);
         batchActive_ = true;
     }
 
@@ -1121,9 +1392,9 @@ bool Renderer2D::enqueueBuildingArraySprite(
         && !material.noTextureShadow
         && shadowLength_ > 0.0001f
         && shadowA_ > 0.004f;
-    const std::size_t neededVertices = castsShadow ? 12 : 6;
-    if (spriteBatch_.size() + neededVertices > kMaxBatchVertices) {
-        flushSpriteBatch();
+    const std::size_t neededVertices = castsShadow ? 8 : 4;
+    if (spriteBatch_.size() + neededVertices > kMaxCompactVertices) {
+        flushSpriteBatch(BatchBreak::Capacity);
         batchActive_ = true;
     }
 
@@ -1166,6 +1437,14 @@ void Renderer2D::setDetailOrigin(float x, float y) {
     detailOriginY_ = y;
 }
 
+void Renderer2D::setGroundSnow(
+    float amount, float tilesPerViewport, float noiseScale, float softness) {
+    groundSnowAmount_ = std::clamp(amount, 0.0f, 1.0f);
+    groundSnowTilesPerViewport_ = std::max(tilesPerViewport, 0.0001f);
+    groundSnowNoiseScale_ = std::max(noiseScale, 0.0001f);
+    groundSnowSoftness_ = std::max(softness, 0.001f);
+}
+
 void Renderer2D::drawMenuBackground(
     float framebufferAspect,
     float backgroundR,
@@ -1181,9 +1460,9 @@ void Renderer2D::drawMenuBackground(
         return;
     }
 
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Pipeline);
+    flushSdfTextBatch(BatchBreak::Pipeline);
+    flushRectBatch(BatchBreak::Pipeline);
 
     ShaderProgram* shader = nullptr;
     try {
@@ -1204,7 +1483,7 @@ void Renderer2D::drawMenuBackground(
     shader->setFloat("u_effect_quality", effectQuality_);
 
     glBindVertexArray(squareVao_->id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Background, 6);
     glBindVertexArray(0);
 }
 
@@ -1223,9 +1502,9 @@ void Renderer2D::drawCinematicBackdrop(
         return;
     }
 
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Pipeline);
+    flushSdfTextBatch(BatchBreak::Pipeline);
+    flushRectBatch(BatchBreak::Pipeline);
 
     ShaderProgram* shader = nullptr;
     try {
@@ -1248,7 +1527,7 @@ void Renderer2D::drawCinematicBackdrop(
     shader->setFloat("u_effect_quality", effectQuality_);
 
     glBindVertexArray(squareVao_->id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Background, 6);
     glBindVertexArray(0);
 }
 
@@ -1257,9 +1536,9 @@ void Renderer2D::drawWhiteOut(float framebufferAspect, float radius, float inten
         return;
     }
 
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Pipeline);
+    flushSdfTextBatch(BatchBreak::Pipeline);
+    flushRectBatch(BatchBreak::Pipeline);
 
     ShaderProgram* shader = nullptr;
     try {
@@ -1279,11 +1558,13 @@ void Renderer2D::drawWhiteOut(float framebufferAspect, float radius, float inten
     shader->setFloat("u_aspect", framebufferAspect);
 
     glBindVertexArray(squareVao_->id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Background, 6);
     glBindVertexArray(0);
 }
 
 void Renderer2D::beginFrame() {
+    renderMetrics_ = {};
+    spriteMaterialMasks_.clear();
     if (!hasDeviceResources()) {
         return;
     }
@@ -1305,21 +1586,25 @@ void Renderer2D::beginFrame() {
     // Shadow cache is implicitly invalidated by the frame index increment,
     // but we also clear the caster pointer for safety.
     cachedShadowCasters_ = nullptr;
+    ++frameIndex_;
     // Shader time: allow a one-frame override from setShaderTime().
     if (shaderTimeOverride_ >= 0.0f) {
         shaderTimeSeconds_ = shaderTimeOverride_;
         shaderTimeOverride_ = -1.0f;
     } else {
-        ++frameIndex_;
         shaderTimeSeconds_ = static_cast<float>(frameIndex_) * (1.0f / 60.0f);
     }
+    clearFrameColor();
+}
+
+void Renderer2D::clearFrameColor() {
     glClearColor(0.022f, 0.018f, 0.012f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
 void Renderer2D::beginRectBatch(float framebufferAspect) {
-    flushSpriteBatch();
-    flushSdfTextBatch();
+    flushSpriteBatch(BatchBreak::Pipeline);
+    flushSdfTextBatch(BatchBreak::Pipeline);
     rectBatchAspect_ = framebufferAspect;
     rectBatch_.clear();
     rectBatchActive_ = hasRectBatch();
@@ -1357,16 +1642,13 @@ void Renderer2D::appendClipRectQuad(
     const auto [x2, y2] = clipCorner(1.0f, 1.0f);
     const auto [x3, y3] = clipCorner(-1.0f, 1.0f);
 
-    const BatchVertex tri0[] = {
-        {x0, y0, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {x1, y1, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {x2, y2, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {x0, y0, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {x2, y2, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {x3, y3, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
+    const RectVertex quad[] = {
+        {x0, y0, red, green, blue, alpha},
+        {x1, y1, red, green, blue, alpha},
+        {x2, y2, red, green, blue, alpha},
+        {x3, y3, red, green, blue, alpha},
     };
-
-    rectBatch_.insert(rectBatch_.end(), std::begin(tri0), std::end(tri0));
+    rectBatch_.insert(rectBatch_.end(), std::begin(quad), std::end(quad));
 }
 
 void Renderer2D::appendClipViewportQuad(
@@ -1392,16 +1674,13 @@ void Renderer2D::appendClipViewportQuad(
     const auto [cx2, cy2] = toClip(x2, y2);
     const auto [cx3, cy3] = toClip(x3, y3);
 
-    const BatchVertex tri0[] = {
-        {cx0, cy0, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {cx1, cy1, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {cx2, cy2, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {cx0, cy0, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {cx2, cy2, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
-        {cx3, cy3, 0.0f, 0.0f, 0.0f, red, green, blue, alpha},
+    const RectVertex quad[] = {
+        {cx0, cy0, red, green, blue, alpha},
+        {cx1, cy1, red, green, blue, alpha},
+        {cx2, cy2, red, green, blue, alpha},
+        {cx3, cy3, red, green, blue, alpha},
     };
-
-    rectBatch_.insert(rectBatch_.end(), std::begin(tri0), std::end(tri0));
+    rectBatch_.insert(rectBatch_.end(), std::begin(quad), std::end(quad));
 }
 
 bool Renderer2D::enqueueClipQuadInternal(
@@ -1423,12 +1702,12 @@ bool Renderer2D::enqueueClipQuadInternal(
     }
 
     if (rectBatchAspect_ != framebufferAspect) {
-        flushRectBatch();
+        flushRectBatch(BatchBreak::Aspect);
         beginRectBatch(framebufferAspect);
     }
 
-    if (rectBatch_.size() + 6 > kMaxBatchVertices) {
-        flushRectBatch();
+    if (rectBatch_.size() + 4 > kMaxCompactVertices) {
+        flushRectBatch(BatchBreak::Capacity);
         beginRectBatch(framebufferAspect);
     }
 
@@ -1451,12 +1730,12 @@ bool Renderer2D::enqueueRectQuad(
     }
 
     if (rectBatchAspect_ != framebufferAspect) {
-        flushRectBatch();
+        flushRectBatch(BatchBreak::Aspect);
         beginRectBatch(framebufferAspect);
     }
 
-    if (rectBatch_.size() + 6 > kMaxBatchVertices) {
-        flushRectBatch();
+    if (rectBatch_.size() + 4 > kMaxCompactVertices) {
+        flushRectBatch(BatchBreak::Capacity);
         beginRectBatch(framebufferAspect);
     }
 
@@ -1464,7 +1743,7 @@ bool Renderer2D::enqueueRectQuad(
     return true;
 }
 
-void Renderer2D::flushRectBatch() {
+void Renderer2D::flushRectBatch(BatchBreak reason) {
     if (!rectBatchActive_ || rectBatch_.empty() || !hasRectBatch()) {
         rectBatch_.clear();
         rectBatchActive_ = false;
@@ -1474,21 +1753,16 @@ void Renderer2D::flushRectBatch() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, spriteAdditive_ ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
 
-    glBindVertexArray(batchVao_->id());
-    glBindBuffer(GL_ARRAY_BUFFER, batchVbo_->id());
-    ensureBatchBuffer(rectBatch_.size());
-    glBufferSubData(
-        GL_ARRAY_BUFFER,
-        0,
-        static_cast<GLsizeiptr>(rectBatch_.size() * sizeof(BatchVertex)),
-        rectBatch_.data());
+    uploadCompactQuads(rectStream_, RenderWork::Rect,
+        rectBatch_.size() * sizeof(RectVertex), rectBatch_.data());
 
     ShaderProgram& shader = shaders_.program(ShaderId::Rect2DBatch);
     shader.use();
     shader.setFloat("u_time", shaderTimeSeconds_);
     shader.setFloat("u_effect_quality", effectQuality_);
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(rectBatch_.size()));
+    drawCompactQuads(RenderWork::Rect, rectBatch_.size());
     ++rectBatchFlushes_;
+    ++renderMetrics_.batchBreaks[static_cast<std::size_t>(reason)];
     glBindVertexArray(0);
 
     rectBatch_.clear();
@@ -1496,12 +1770,13 @@ void Renderer2D::flushRectBatch() {
 }
 
 void Renderer2D::beginSpriteBatch(float framebufferAspect) {
-    flushRectBatch();
-    flushSdfTextBatch();
+    flushRectBatch(BatchBreak::Pipeline);
+    flushSdfTextBatch(BatchBreak::Pipeline);
     batchAspect_ = framebufferAspect;
     batchTextureId_ = 0;
     spriteBatch_.clear();
-    batchHasShadowCopies_ = false;
+    shadowIndices_.clear();
+    batchRefreshesShadowMap_ = false;
     batchActive_ = hasSpriteBatch();
 }
 
@@ -1569,7 +1844,10 @@ void Renderer2D::appendSpriteQuad(
     const auto [x3, y3] = clipCorner(-1.0f, 1.0f);
 
     const float kind = static_cast<float>(static_cast<int>(material.kind));
-    const float wetness = material.wetness;
+    const bool character = isCharacterMaterial(material.kind);
+    const float wetness = character
+        ? std::max(material.wetness, material.character.wetness)
+        : material.wetness;
     const float emissive = material.emissive;
     // Which slice of the detail array this material reads. It rides in the slot
     // that used to carry a detail-map rotation nothing ever set, so selecting a
@@ -1580,7 +1858,7 @@ void Renderer2D::appendSpriteQuad(
     const float detailStrength = material.detail.strength;
     const float detailOffsetU = material.detail.offsetU;
     const float detailOffsetV = material.detail.offsetV;
-    const float occluded = material.occluded;
+    const float occluded = character ? material.character.occlusion : material.occluded;
     // One float carries flags, a five-bit tile-stable corner seed and the
     // per-side/per-corner edge description. The complete 24-bit value remains
     // exactly representable by a float, without another vertex attribute.
@@ -1593,11 +1871,20 @@ void Renderer2D::appendSpriteQuad(
         | ((static_cast<int>(material.cornerStyle) & 0x1F) << 3)
         | (static_cast<int>(material.edgeMask & 0xFFFFu) << 8);
     const float materialFlags = static_cast<float>(packedFlags);
-    const float transitionMode = static_cast<float>(
-        static_cast<int>(material.transition.layer));
-    const float transitionAxis = static_cast<float>(material.transition.axisOrSideMask);
-    const float transitionJitter = material.transition.jitter;
-    const float transitionOrigin = material.transition.tangentOrigin;
+    // Character materials use this attribute for the pose basis and flash.
+    const float transitionMode = character ? cosAngle
+        : static_cast<float>(static_cast<int>(material.transition.layer));
+    const float transitionAxis = character ? sinAngle
+        : static_cast<float>(material.transition.axisOrSideMask);
+    const float transitionJitter = character ? mirrorX : material.transition.jitter;
+    const float transitionOrigin = character ? material.character.impactFlash
+        : material.transition.tangentOrigin;
+    // Step edges (4 bits per side). Its own attribute because the packed float
+    // above is exactly full at 24 bits; see MaterialParams2D::heightEdges.
+    const float heightEdgeMask = static_cast<float>(material.heightEdges & 0xFFFFu);
+    // Settled snow on this surface. Its own attribute because the packed float
+    // above is exactly full at 24 bits; see MaterialParams2D::snow.
+    const float snow = material.snow;
 
     // Per-corner atlas UV under an orientation index 0..7 (bits 0-1: quarter
     // turns of the content, bit 2: horizontal mirror applied first). The
@@ -1640,16 +1927,20 @@ void Renderer2D::appendSpriteQuad(
     const auto [nextU3, nextV3] = cornerUv(-1.0f, 1.0f, nextFrameUv);
 
     const float buildingArrayLayerFloat = static_cast<float>(currentBuildingArrayLayer_);
-    const BatchVertex tri0[] = {
-        {x0, y0, 0.0f, sourceU0, sourceV0, red, green, blue, alpha, -1.0f, -1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU0, nextV0, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin},
-        {x1, y1, 0.0f, sourceU1, sourceV1, red, green, blue, alpha, 1.0f, -1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU1, nextV1, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin},
-        {x2, y2, 0.0f, sourceU2, sourceV2, red, green, blue, alpha, 1.0f, 1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU2, nextV2, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin},
-        {x0, y0, 0.0f, sourceU0, sourceV0, red, green, blue, alpha, -1.0f, -1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU0, nextV0, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin},
-        {x2, y2, 0.0f, sourceU2, sourceV2, red, green, blue, alpha, 1.0f, 1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU2, nextV2, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin},
-        {x3, y3, 0.0f, sourceU3, sourceV3, red, green, blue, alpha, -1.0f, 1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU3, nextV3, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin},
+    const BatchVertex quad[] = {
+        {x0, y0, 0.0f, sourceU0, sourceV0, red, green, blue, alpha, -1.0f, -1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU0, nextV0, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin, heightEdgeMask, snow},
+        {x1, y1, 0.0f, sourceU1, sourceV1, red, green, blue, alpha, 1.0f, -1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU1, nextV1, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin, heightEdgeMask, snow},
+        {x2, y2, 0.0f, sourceU2, sourceV2, red, green, blue, alpha, 1.0f, 1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU2, nextV2, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin, heightEdgeMask, snow},
+        {x3, y3, 0.0f, sourceU3, sourceV3, red, green, blue, alpha, -1.0f, 1.0f, blendRed, blendGreen, blendBlue, blendLeft, blendRight, blendDown, blendUp, kind, wetness, emissive, detailLayer, nextU3, nextV3, frameBlend, detailScale, detailStrength, detailOffsetU, detailOffsetV, occluded, materialFlags, buildingArrayLayerFloat, transitionMode, transitionAxis, transitionJitter, transitionOrigin, heightEdgeMask, snow},
     };
 
-    spriteBatch_.insert(spriteBatch_.end(), std::begin(tri0), std::end(tri0));
+    if (material.kind == MaterialKind2D::Shadow) {
+        const std::size_t first = spriteBatch_.size();
+        for (const auto corner : kQuadIndices) {
+            shadowIndices_.push_back(static_cast<std::uint16_t>(first + corner));
+        }
+    }
+    spriteBatch_.insert(spriteBatch_.end(), std::begin(quad), std::end(quad));
 }
 
 bool Renderer2D::enqueueSprite(
@@ -1680,7 +1971,7 @@ bool Renderer2D::enqueueSprite(
 
     const unsigned int textureId = texture.id();
     if (batchTextureId_ != 0 && batchTextureId_ != textureId) {
-        flushSpriteBatch();
+        flushSpriteBatch(BatchBreak::Texture);
         batchActive_ = true;
     }
 
@@ -1694,9 +1985,9 @@ bool Renderer2D::enqueueSprite(
         && !material.noTextureShadow
         && shadowLength_ > 0.0001f
         && shadowA_ > 0.004f;
-    const std::size_t neededVertices = castsShadow ? 12 : 6;
-    if (spriteBatch_.size() + neededVertices > kMaxBatchVertices) {
-        flushSpriteBatch();
+    const std::size_t neededVertices = castsShadow ? 8 : 4;
+    if (spriteBatch_.size() + neededVertices > kMaxCompactVertices) {
+        flushSpriteBatch(BatchBreak::Capacity);
         batchActive_ = true;
     }
 
@@ -1797,7 +2088,7 @@ bool Renderer2D::enqueueSpriteRotated(
 
     const unsigned int textureId = texture.id();
     if (batchTextureId_ != 0 && batchTextureId_ != textureId) {
-        flushSpriteBatch();
+        flushSpriteBatch(BatchBreak::Texture);
         batchActive_ = true;
     }
 
@@ -1806,9 +2097,9 @@ bool Renderer2D::enqueueSpriteRotated(
         && !material.noTextureShadow
         && shadowLength_ > 0.0001f
         && shadowA_ > 0.004f;
-    const std::size_t neededVertices = castsTextureShadow ? 12 : 6;
-    if (spriteBatch_.size() + neededVertices > kMaxBatchVertices) {
-        flushSpriteBatch();
+    const std::size_t neededVertices = castsTextureShadow ? 8 : 4;
+    if (spriteBatch_.size() + neededVertices > kMaxCompactVertices) {
+        flushSpriteBatch(BatchBreak::Capacity);
         batchActive_ = true;
     }
 
@@ -1820,7 +2111,7 @@ bool Renderer2D::enqueueSpriteRotated(
     // reads as a 3D object casting onto the ground rather than a paper cutout.
     // Oblique sun additionally widens the silhouette (shadowWidthScale_).
     if (castsTextureShadow) {
-        batchHasShadowCopies_ = true;
+        batchRefreshesShadowMap_ = true;
         const float safeAspect = std::max(batchAspect_, 0.0001f);
         const float shadowShearX = -materialLightDirectionX_ * halfHeight * shadowLength_ / safeAspect;
         const float shadowShearY = -materialLightDirectionY_ * halfHeight * shadowLength_;
@@ -1892,21 +2183,31 @@ bool Renderer2D::enqueueSpriteRotated(
     return true;
 }
 
-void Renderer2D::ensureBatchBuffer(std::size_t vertexCount) {
-    const std::size_t needed = vertexCount * sizeof(BatchVertex);
-    if (needed <= batchBufferBytes_) {
-        return;
+void Renderer2D::uploadCompactQuads(QuadStream& stream, RenderWork work, std::size_t bytes, const void* data) {
+    glBindVertexArray(stream.vao->id());
+    glBindBuffer(GL_ARRAY_BUFFER, stream.vbo->id());
+    if (bytes > stream.capacityBytes) {
+        // Grow geometrically and keep each UI stream independent of the
+        // per-flush sprite orphaning path.
+        stream.capacityBytes = std::max(bytes, stream.capacityBytes * 2);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(stream.capacityBytes), nullptr, GL_DYNAMIC_DRAW);
     }
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(needed), nullptr, GL_DYNAMIC_DRAW);
-    batchBufferBytes_ = needed;
+    updateVertexData(work, static_cast<GLsizeiptr>(bytes), data);
 }
 
-void Renderer2D::flushSpriteBatch() {
+void Renderer2D::drawCompactQuads(RenderWork work, std::size_t vertexCount) {
+    const auto indices = static_cast<GLsizei>(vertexCount / 4 * std::size(kQuadIndices));
+    glDrawElements(GL_TRIANGLES, indices, GL_UNSIGNED_SHORT, nullptr);
+    recordDraw(work, indices);
+}
+
+void Renderer2D::flushSpriteBatch(BatchBreak reason) {
     if (!batchActive_ || !hasSpriteBatch()) {
         spriteBatch_.clear();
+        shadowIndices_.clear();
         batchTextureId_ = 0;
         batchActive_ = false;
-        batchHasShadowCopies_ = false;
+        batchRefreshesShadowMap_ = false;
         shadowCasters_ = nullptr;
         contactShadowCasters_ = nullptr;
         contactShadowAlpha_ = 0.0f;
@@ -1916,7 +2217,8 @@ void Renderer2D::flushSpriteBatch() {
         && !shadowCasters_->polygons().empty();
     const bool hasContactCasters = contactShadowCasters_ != nullptr
         && !contactShadowCasters_->polygons().empty()
-        && contactShadowAlpha_ > 0.004f;
+        && contactShadowAlpha_ > 0.004f
+        && shadowMap_.valid() && shadowRaw_.valid();
     if (spriteBatch_.empty() && !hasSunCasters && !hasContactCasters) {
         batchTextureId_ = 0;
         batchActive_ = false;
@@ -1925,110 +2227,83 @@ void Renderer2D::flushSpriteBatch() {
 
     // Empty flushes return above; everything below is one real submission.
     ++spriteBatchFlushes_;
-    glBindVertexArray(batchVao_->id());
-    glBindBuffer(GL_ARRAY_BUFFER, batchVbo_->id());
-    // Orphan the store before uploading: the GPU may still be reading the
-    // previous batch, and SubData into a busy store stalls until it drains.
-    // The orphan is sized to what this flush actually carries, not to the
-    // buffer's maximum: drivers treat a re-specify as allocate-plus-copy, and
-    // on Adreno reserving the full 24k-vertex store on every flush made the
-    // driver memmove megabytes per bucket (that was 40 ms of a world frame).
-    const std::size_t batchBytes = spriteBatch_.size() * sizeof(BatchVertex);
-    glBufferData(
-        GL_ARRAY_BUFFER,
-        static_cast<GLsizeiptr>(batchBytes),
-        nullptr,
-        GL_DYNAMIC_DRAW);
-    batchBufferBytes_ = batchBytes;
-    glBufferSubData(
-        GL_ARRAY_BUFFER,
-        0,
-        static_cast<GLsizeiptr>(spriteBatch_.size() * sizeof(BatchVertex)),
-        spriteBatch_.data());
-
-    // Remember the destination we are actually drawing into so the shadow
-    // passes can bind their own FBOs and we can restore afterwards.
-    //
-    // Queried ONCE PER FRAME, not once per flush. Two glGetIntegerv calls cost
-    // 0.44 ms of CPU - each one is a driver round-trip that has to drain the
-    // command stream before it answers - and a world frame costs fourteen
-    // flushes, so asking every time burned six milliseconds a frame on state
-    // the renderer already knew. Within one frame the destination is constant:
-    // Renderer2D is the only thing in the engine that binds a framebuffer, and
-    // every one of its own binds goes through noteRenderTargetChanged(), so a
-    // flush always sees either the default framebuffer or the one dynamic
-    // resolution target it has been drawing into all frame.
-    if (!renderTargetKnown_) {
-        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &renderTargetFbo_);
-        glGetIntegerv(GL_VIEWPORT, renderTargetViewport_);
-        renderTargetKnown_ = true;
+    ++renderMetrics_.batchBreaks[static_cast<std::size_t>(reason)];
+    const bool hasSprites = !spriteBatch_.empty();
+    if (hasSprites) {
+        glBindVertexArray(batchVao_->id());
+        glBindBuffer(GL_ARRAY_BUFFER, batchVbo_->id());
+        // Orphan only the bytes this batch uses. The previous draw may still
+        // be reading the old store, and oversized stores are costly on Adreno.
+        const auto bytes = static_cast<GLsizeiptr>(spriteBatch_.size() * sizeof(BatchVertex));
+        glBufferData(GL_ARRAY_BUFFER, bytes, nullptr, GL_DYNAMIC_DRAW);
+        updateVertexData(RenderWork::Sprite, bytes, spriteBatch_.data());
     }
-    const GLint previousFbo = renderTargetFbo_;
-    const GLint previousViewport[4] = {
-        renderTargetViewport_[0],
-        renderTargetViewport_[1],
-        renderTargetViewport_[2],
-        renderTargetViewport_[3]};
 
     const bool hasSunPass = shadowEnabled_
         && shadowMap_.valid()
         && shadowBlur_.valid()
         && shadowRaw_.valid();
     const bool hasShadowPass = hasSunPass || hasContactCasters;
-
-    // Shadow cache: skip re-rendering the sun shadow map when the caster set,
-    // frame, resolution, and shadow enabled state haven't changed AND the batch
-    // about to draw carries no new texture-shadow copies. The sprite-copy path
-    // rasterises the current batch only, so a flush that brings new copies must
-    // repaint the map to reach them; skipping here left those casters' copies
-    // discarded by the lit pass without ever entering the map, which silently
-    // dropped their shadows (this is what the player silhouette probe caught).
-    // Polygon casters are frozen before the first sprite, so a copy-free flush
-    // can safely reuse the map: the polygons redraw identically anyway.
     const bool shadowCacheMatches = (cachedShadowCasters_ == shadowCasters_)
         && (cachedShadowFrame_ == frameIndex_)
         && (cachedShadowWidth_ == shadowBufferWidth_)
         && (cachedShadowHeight_ == shadowBufferHeight_)
         && (cachedShadowEnabled_ == shadowEnabled_);
-    const bool useCachedShadowMap = hasSunPass
-        && shadowCacheMatches
-        && !batchHasShadowCopies_;
+    const ShadowCaster2D* activeContactCasters = hasContactCasters ? contactShadowCasters_ : nullptr;
+    const bool contactCacheMatches = cachedContactCasters_ == activeContactCasters
+        && (!hasContactCasters || (cachedContactShadowAlpha_ == contactShadowAlpha_
+            && cachedContactAspect_ == batchAspect_));
+    const bool refreshShadowMap = hasShadowPass
+        && (!shadowCacheMatches || !contactCacheMatches
+            || (hasSunPass && batchRefreshesShadowMap_));
 
-    if (hasShadowPass) {
-        if (!useCachedShadowMap) {
-            // Incremental when only the copy-arrival bit differs: the raw map
-            // already holds this frame's earlier batches and polygons, so the
-            // append adds exactly the new copies. Besides skipping the polygon
-            // re-rasterisation and the clear, this fixes a coverage gap: the
-            // old clear+redraw-current-batch path dropped every earlier flush's
-            // copies from the map whenever one frame split into several flushes.
-            renderShadowMapPass(shadowCacheMatches);
-            if (hasSunPass) {
-                blurShadowMap();
-            }
-            // Update cache after generating a fresh shadow map.
-            cachedShadowCasters_ = shadowCasters_;
-            cachedShadowFrame_ = frameIndex_;
-            cachedShadowWidth_ = shadowBufferWidth_;
-            cachedShadowHeight_ = shadowBufferHeight_;
-            cachedShadowEnabled_ = shadowEnabled_;
+    if (refreshShadowMap) {
+        // Save the destination once per target, only when a shadow pass can
+        // touch it. Copy-free batches using a cached map stay on this FBO.
+        if (!renderTargetKnown_) {
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &renderTargetFbo_);
+            glGetIntegerv(GL_VIEWPORT, renderTargetViewport_);
+            renderTargetKnown_ = true;
         }
-        // The contact pass runs after the sun pass, and after the blur when
-        // there is a sun throw, on purpose: a sole patch is small enough that
-        // the 9-tap Gaussian turns it into a soft smudge, and the hard edge is
-        // the part that reads as ground contact. It still shares the same map
-        // and MAX blend, so a darker sun shadow wins where the two overlap.
-        // With no sun throw there is nothing to blur, so the map is already
-        // clear when this runs.
-        renderContactShadowPass();
-        // Restore the destination framebuffer and viewport for the lit pass.
-        glBindFramebuffer(GL_FRAMEBUFFER, previousFbo);
-        glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
-        // blurShadowMap bound the full-screen quad VAO; rebind the batch VAO
-        // so the lit pass reads the sprite vertex data.
-        glBindVertexArray(batchVao_->id());
+
+        renderShadowMapPass(hasSunPass && shadowCacheMatches);
+        if (hasSunPass) {
+            blurShadowMap();
+        }
+        if (hasContactCasters) {
+            renderContactShadowPass();
+        }
+        cachedShadowCasters_ = shadowCasters_;
+        cachedContactCasters_ = activeContactCasters;
+        cachedContactShadowAlpha_ = contactShadowAlpha_;
+        cachedContactAspect_ = batchAspect_;
+        cachedShadowFrame_ = frameIndex_;
+        cachedShadowWidth_ = shadowBufferWidth_;
+        cachedShadowHeight_ = shadowBufferHeight_;
+        cachedShadowEnabled_ = shadowEnabled_;
+
+        ++renderWork(RenderWork::Sprite).framebufferBinds;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(renderTargetFbo_));
+        glViewport(renderTargetViewport_[0], renderTargetViewport_[1],
+            renderTargetViewport_[2], renderTargetViewport_[3]);
+        if (hasSprites) {
+            glBindVertexArray(batchVao_->id());
+        }
     }
 
+    if (hasSprites) {
+        drawLitSpriteBatch(hasShadowPass);
+    }
+
+    spriteBatch_.clear();
+    shadowIndices_.clear();
+    batchTextureId_ = 0;
+    batchActive_ = false;
+    batchRefreshesShadowMap_ = false;
+    currentBuildingArrayLayer_ = -1;
+}
+
+void Renderer2D::drawLitSpriteBatch(bool hasShadowPass) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, spriteAdditive_ ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
 
@@ -2051,7 +2326,17 @@ void Renderer2D::flushSpriteBatch() {
     shader.setFloat("u_effect_quality", effectQuality_);
     shader.setFloat("u_aspect", std::max(batchAspect_, 0.0001f));
     shader.setVec2("u_detail_origin", detailOriginX_, detailOriginY_);
+    // The snow layer over the open ground: how much of it there is, how many
+    // world tiles fit in a viewport unit, the size of one drift and how soft
+    // the edge of the snow is.
+    shader.setVec4(
+        "u_snow",
+        groundSnowAmount_,
+        groundSnowTilesPerViewport_,
+        groundSnowNoiseScale_,
+        groundSnowSoftness_);
     shader.setVec2("u_light_direction", materialLightDirectionX_, materialLightDirectionY_);
+    shader.setVec2("u_character_light", characterLightElevation_, characterLightIntensity_);
     // The boundary treatment table. It comes from the caller, not from a
     // function in the shader, because the materials are the caller's: a game
     // that adds a rock type should not have to edit the library's GLSL to give
@@ -2092,6 +2377,9 @@ void Renderer2D::flushSpriteBatch() {
     shader.setFloat("u_fogDensity", fogDensity_);
     shader.setVec2("u_fogCenter", fogCenterX_, fogCenterY_);
     shader.setVec2("u_fogWorldScale", fogWorldScaleX_, fogWorldScaleY_);
+    shader.setVec4("u_localFogBounds", localFogBounds_[0], localFogBounds_[1],
+        localFogBounds_[2], localFogBounds_[3]);
+    shader.setVec2("u_localFog", localFogFeather_, localFogStrength_);
     shader.setFloat("u_vignette", vignetteStrength_);
 
     const bool hasNormalMap = spriteNormalTexture_ != nullptr && spriteNormalTexture_->valid();
@@ -2127,73 +2415,57 @@ void Renderer2D::flushSpriteBatch() {
     if (hasNormalMap) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, spriteNormalTexture_->id());
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasDetailMap) {
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D_ARRAY, spriteDetailTexture_->id());
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasBuildingArray) {
         glActiveTexture(GL_TEXTURE5);
         glBindTexture(GL_TEXTURE_2D_ARRAY, buildingTextureArray_->id());
-        glActiveTexture(GL_TEXTURE0);
     }
 
     if (hasShadowPass) {
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, shadowMap_.colorTexture().id);
-        glActiveTexture(GL_TEXTURE0);
     } else {
-        // Bind something valid to unit 3 even when shadows are off so the
-        // shader sampler is never unbound; the branch will not sample it.
+        // Keep the 2D sampler bound even when the shadow branch is disabled.
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, batchTextureId_);
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasMaterialMask) {
         glActiveTexture(GL_TEXTURE4);
         glBindTexture(GL_TEXTURE_2D, materialMask->id());
-        glActiveTexture(GL_TEXTURE0);
     }
 
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(spriteBatch_.size()));
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quadElementBuffer_->id());
+    drawCompactQuads(RenderWork::Sprite, spriteBatch_.size());
     if (hasNormalMap) {
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasDetailMap) {
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasBuildingArray) {
         glActiveTexture(GL_TEXTURE5);
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasShadowPass) {
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE0);
     }
     if (hasMaterialMask) {
         glActiveTexture(GL_TEXTURE4);
         glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE0);
     }
+    glActiveTexture(GL_TEXTURE0);
     glBindVertexArray(0);
-
-    spriteBatch_.clear();
-    batchTextureId_ = 0;
-    batchActive_ = false;
-    batchHasShadowCopies_ = false;
-    currentBuildingArrayLayer_ = -1;
 }
 
 void Renderer2D::renderShadowMapPass(bool incremental) {
-    shadowRaw_.bind();
+    bindTarget(RenderWork::ShadowSilhouette, shadowRaw_);
     if (!incremental) {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -2201,17 +2473,13 @@ void Renderer2D::renderShadowMapPass(bool incremental) {
         // no sun pass there is no blur - clear the display map here too or a
         // contact-only frame would keep last frame's patches.
         if (shadowMap_.valid()) {
-            shadowMap_.bind();
+            bindTarget(RenderWork::ShadowSilhouette, shadowMap_);
             glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
-            shadowRaw_.bind();
+            bindTarget(RenderWork::ShadowSilhouette, shadowRaw_);
         }
     }
 
-    // The sprite-copy path and the sun polygon set only exist when the sun
-    // throw is enabled. At noon the contact pass still needs a cleared map,
-    // but drawing the whole world batch through the shadow shader just to
-    // discard every fragment is pure cost; skip it.
     if (shadowEnabled_) {
         // Darkest-wins accumulation: every caster writes its darkness and the
         // MAX equation keeps the darkest single value per pixel. Overlapping
@@ -2219,24 +2487,40 @@ void Renderer2D::renderShadowMapPass(bool incremental) {
         // shadow instead of multiplying toward black. GL_MAX is core on every
         // target we ship (desktop GL 3.3, Android GLES 3.x). MAX is also what
         // makes the incremental append exact: re-drawn fragments are no-ops.
-        glEnable(GL_BLEND);
-        glBlendEquation(GL_MAX);
-        glBlendFunc(GL_ONE, GL_ONE);
+        renderMetrics_.shadowSilhouetteVerticesSkipped +=
+            spriteBatch_.size() / 4 * std::size(kQuadIndices) - shadowIndices_.size();
+        const bool drawPolygons = !incremental && shadowCasters_ != nullptr
+            && !shadowCasters_->polygons().empty();
+        if (!shadowIndices_.empty() || drawPolygons) {
+            glEnable(GL_BLEND);
+            glBlendEquation(GL_MAX);
+            glBlendFunc(GL_ONE, GL_ONE);
+        }
 
-        ShaderProgram& shader = shaders_.program(ShaderId::ShadowMap);
-        shader.use();
-        shader.setInt("u_texture", 0);
-        shader.setFloat("u_aspect", std::max(batchAspect_, 0.0001f));
+        if (!shadowIndices_.empty()) {
+            ShaderProgram& shader = shaders_.program(ShaderId::ShadowMap);
+            shader.use();
+            shader.setInt("u_texture", 0);
+            shader.setFloat("u_aspect", std::max(batchAspect_, 0.0001f));
 
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, batchTextureId_);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, batchTextureId_);
 
-        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(spriteBatch_.size()));
+            // Reuse the colour batch's vertices, submitting only the indices
+            // of the quads that the shadow shader can rasterize.
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, shadowElementBuffer_->id());
+            const auto bytes = static_cast<GLsizeiptr>(shadowIndices_.size() * sizeof(shadowIndices_[0]));
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes, shadowIndices_.data(), GL_STREAM_DRAW);
+            renderWork(RenderWork::ShadowSilhouette).bufferUploadBytes += static_cast<std::uint64_t>(bytes);
+            const auto vertices = static_cast<GLsizei>(shadowIndices_.size());
+            glDrawElements(GL_TRIANGLES, vertices, GL_UNSIGNED_SHORT, nullptr);
+            recordDraw(RenderWork::ShadowSilhouette, vertices);
+        }
 
         // The polygons are frozen for the whole frame, so an incremental
         // render finds them already in the raw map and must not pay for them
         // again.
-        if (!incremental) {
+        if (drawPolygons) {
             renderPolygonShadowPass();
         }
     }
@@ -2313,11 +2597,10 @@ void Renderer2D::renderPolygonShadowPass() {
         if (!polygonShadowVertices_.empty()) {
             glBindVertexArray(polygonShadowVao_->id());
             glBindBuffer(GL_ARRAY_BUFFER, polygonShadowVbo_->id());
-            glBufferData(
-                GL_ARRAY_BUFFER,
+            uploadVertexData(
+                RenderWork::ShadowPolygon,
                 static_cast<GLsizeiptr>(polygonShadowVertices_.size() * sizeof(PolygonShadowVertex)),
-                polygonShadowVertices_.data(),
-                GL_DYNAMIC_DRAW);
+                polygonShadowVertices_.data());
         }
     }
 
@@ -2332,30 +2615,20 @@ void Renderer2D::renderPolygonShadowPass() {
 
     glDisable(GL_CULL_FACE);
     glBindVertexArray(polygonShadowVao_->id());
-    glBindBuffer(GL_ARRAY_BUFFER, polygonShadowVbo_->id());
 
-    glVertexAttribPointer(
-        0, 2, GL_FLOAT, GL_FALSE, sizeof(PolygonShadowVertex),
-        reinterpret_cast<void*>(offsetof(PolygonShadowVertex, x)));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(
-        1, 1, GL_FLOAT, GL_FALSE, sizeof(PolygonShadowVertex),
-        reinterpret_cast<void*>(offsetof(PolygonShadowVertex, alpha)));
-    glEnableVertexAttribArray(1);
-
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(polygonShadowVertices_.size()));
+    drawTriangles(RenderWork::ShadowPolygon, static_cast<GLsizei>(polygonShadowVertices_.size()));
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
 }
 
-void Renderer2D::renderContactShadowPass() {
+bool Renderer2D::renderContactShadowPass() {
     if (contactShadowCasters_ == nullptr
         || contactShadowCasters_->polygons().empty()
         || contactShadowAlpha_ <= 0.004f
         || contactShadowVao_ == nullptr
         || contactShadowVbo_ == nullptr) {
-        return;
+        return false;
     }
 
     // This pass deliberately runs after the sun pass and, when the sun is
@@ -2390,23 +2663,22 @@ void Renderer2D::renderContactShadowPass() {
         if (!contactShadowVertices_.empty()) {
             glBindVertexArray(contactShadowVao_->id());
             glBindBuffer(GL_ARRAY_BUFFER, contactShadowVbo_->id());
-            glBufferData(
-                GL_ARRAY_BUFFER,
+            uploadVertexData(
+                RenderWork::ShadowContact,
                 static_cast<GLsizeiptr>(
                     contactShadowVertices_.size() * sizeof(PolygonShadowVertex)),
-                contactShadowVertices_.data(),
-                GL_DYNAMIC_DRAW);
+                contactShadowVertices_.data());
         }
     }
 
     if (contactShadowVertices_.empty()) {
-        return;
+        return false;
     }
 
     // blurShadowMap() left the shadow map bound and blend disabled. Bind it
     // again so the viewport and target are explicit, then restore MAX blending
     // for the same darkest-wins accumulation the sun pass uses.
-    shadowMap_.bind();
+    bindTarget(RenderWork::ShadowContact, shadowMap_);
     glEnable(GL_BLEND);
     glBlendEquation(GL_MAX);
     glBlendFunc(GL_ONE, GL_ONE);
@@ -2418,25 +2690,15 @@ void Renderer2D::renderContactShadowPass() {
 
     glDisable(GL_CULL_FACE);
     glBindVertexArray(contactShadowVao_->id());
-    glBindBuffer(GL_ARRAY_BUFFER, contactShadowVbo_->id());
 
-    glVertexAttribPointer(
-        0, 2, GL_FLOAT, GL_FALSE, sizeof(PolygonShadowVertex),
-        reinterpret_cast<void*>(offsetof(PolygonShadowVertex, x)));
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(
-        1, 1, GL_FLOAT, GL_FALSE, sizeof(PolygonShadowVertex),
-        reinterpret_cast<void*>(offsetof(PolygonShadowVertex, alpha)));
-    glEnableVertexAttribArray(1);
-
-    glDrawArrays(
-        GL_TRIANGLES, 0, static_cast<GLsizei>(contactShadowVertices_.size()));
+    drawTriangles(RenderWork::ShadowContact, static_cast<GLsizei>(contactShadowVertices_.size()));
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
     // Every later pass assumes additive blending; restore it here so the
     // caller's lit pass needs no knowledge of the contact pass.
     glBlendEquation(GL_FUNC_ADD);
+    return true;
 }
 
 void Renderer2D::blurShadowMap() {
@@ -2455,30 +2717,31 @@ void Renderer2D::blurShadowMap() {
     // Blur passes should overwrite, not blend with the clear colour.
     glDisable(GL_BLEND);
 
-    glBindVertexArray(texturedVao_->id());
+    // Immediate UI draws and scene presentation overwrite the textured mesh.
+    glBindVertexArray(squareVao_->id());
 
     // Horizontal pass: shadowRaw_ -> shadowBlur_. The raw accumulation is the
     // blur's source so the display map can be rebuilt from scratch after an
     // incremental append without re-blurring already-blurred content.
-    shadowBlur_.bind();
+    bindTarget(RenderWork::ShadowBlur, shadowBlur_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, shadowRaw_.colorTexture().id);
     shader.setVec2("u_direction", 1.0f, 0.0f);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::ShadowBlur, 6);
 
     // Vertical pass: shadowBlur_ -> shadowMap_
-    shadowMap_.bind();
+    bindTarget(RenderWork::ShadowBlur, shadowMap_);
     glBindTexture(GL_TEXTURE_2D, shadowBlur_.colorTexture().id);
     shader.setVec2("u_direction", 0.0f, 1.0f);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::ShadowBlur, 6);
 
     glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 void Renderer2D::beginSdfTextBatch(float framebufferAspect) {
-    flushSpriteBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Pipeline);
+    flushRectBatch(BatchBreak::Pipeline);
     sdfBatchAspect_ = framebufferAspect;
     sdfTextBatch_.clear();
     sdfBatchActive_ = hasSdfTextBatch();
@@ -2493,11 +2756,21 @@ void Renderer2D::appendSdfQuad(
     float red,
     float green,
     float blue,
-    float alpha) {
+    float alpha,
+    float smoothing,
+    float atlasSlot,
+    const TextRotation* rotation) {
     const float safeAspect = std::max(sdfBatchAspect_, 0.0001f);
     const auto clipCorner = [&](float localX, float localY) -> std::pair<float, float> {
         const float px = localX * halfWidth + x;
         const float py = localY * halfHeight + y;
+        if (rotation != nullptr) {
+            const float ox = px - rotation->pivotX;
+            const float oy = py - rotation->pivotY;
+            return {
+                (rotation->pivotX + ox * rotation->cosine - oy * rotation->sine) / safeAspect,
+                rotation->pivotY + ox * rotation->sine + oy * rotation->cosine};
+        }
         return {px / safeAspect, py};
     };
 
@@ -2506,16 +2779,13 @@ void Renderer2D::appendSdfQuad(
     const auto [x2, y2] = clipCorner(1.0f, 1.0f);
     const auto [x3, y3] = clipCorner(-1.0f, 1.0f);
 
-    const BatchVertex tri0[] = {
-        {x0, y0, 0.0f, uv.u0, uv.v1, red, green, blue, alpha},
-        {x1, y1, 0.0f, uv.u1, uv.v1, red, green, blue, alpha},
-        {x2, y2, 0.0f, uv.u1, uv.v0, red, green, blue, alpha},
-        {x0, y0, 0.0f, uv.u0, uv.v1, red, green, blue, alpha},
-        {x2, y2, 0.0f, uv.u1, uv.v0, red, green, blue, alpha},
-        {x3, y3, 0.0f, uv.u0, uv.v0, red, green, blue, alpha},
+    const SdfVertex quad[] = {
+        {x0, y0, uv.u0, uv.v1, red, green, blue, alpha, smoothing, atlasSlot},
+        {x1, y1, uv.u1, uv.v1, red, green, blue, alpha, smoothing, atlasSlot},
+        {x2, y2, uv.u1, uv.v0, red, green, blue, alpha, smoothing, atlasSlot},
+        {x3, y3, uv.u0, uv.v0, red, green, blue, alpha, smoothing, atlasSlot},
     };
-
-    sdfTextBatch_.insert(sdfTextBatch_.end(), std::begin(tri0), std::end(tri0));
+    sdfTextBatch_.insert(sdfTextBatch_.end(), std::begin(quad), std::end(quad));
 }
 
 bool Renderer2D::enqueueSdfGlyph(
@@ -2527,62 +2797,78 @@ bool Renderer2D::enqueueSdfGlyph(
     float red,
     float green,
     float blue,
-    float alpha) {
+    float alpha,
+    float smoothing,
+    GLuint atlasTexture,
+    const TextRotation* rotation) {
     if (!sdfBatchActive_ || !hasSdfTextBatch() || halfWidth <= 0.0f || halfHeight <= 0.0f) {
         return false;
     }
 
-    if (sdfTextBatch_.size() + 6 > kMaxBatchVertices) {
-        flushSdfTextBatch();
+    if (atlasTexture == 0) {
+        return false;
+    }
+    if (sdfTextBatch_.size() + 4 > kMaxCompactVertices) {
+        flushSdfTextBatch(BatchBreak::Capacity);
         sdfBatchActive_ = true;
     }
 
-    appendSdfQuad(x, y, halfWidth, halfHeight, uv, red, green, blue, alpha);
+    std::size_t slot = 0;
+    while (slot < sdfBatchAtlasCount_ && sdfBatchAtlases_[slot] != atlasTexture) {
+        ++slot;
+    }
+    if (slot == sdfBatchAtlases_.size()) {
+        flushSdfTextBatch(BatchBreak::Font);
+        sdfBatchActive_ = true;
+        slot = 0;
+    }
+    if (slot == sdfBatchAtlasCount_) {
+        sdfBatchAtlases_[sdfBatchAtlasCount_++] = atlasTexture;
+    }
+    appendSdfQuad(x, y, halfWidth, halfHeight, uv, red, green, blue, alpha, smoothing,
+        static_cast<float>(slot), rotation);
     return true;
 }
 
-void Renderer2D::flushSdfTextBatch() {
+void Renderer2D::flushSdfTextBatch(BatchBreak reason) {
     if (!sdfBatchActive_ || sdfTextBatch_.empty() || !hasSdfTextBatch()) {
         sdfTextBatch_.clear();
         sdfBatchActive_ = false;
-        sdfBatchFont_ = nullptr;
+        sdfBatchAtlasCount_ = 0;
         return;
     }
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    glBindVertexArray(batchVao_->id());
-    glBindBuffer(GL_ARRAY_BUFFER, batchVbo_->id());
-    ensureBatchBuffer(sdfTextBatch_.size());
-    glBufferSubData(
-        GL_ARRAY_BUFFER,
-        0,
-        static_cast<GLsizeiptr>(sdfTextBatch_.size() * sizeof(BatchVertex)),
-        sdfTextBatch_.data());
+    uploadCompactQuads(sdfStream_, RenderWork::Text,
+        sdfTextBatch_.size() * sizeof(SdfVertex), sdfTextBatch_.data());
 
     ShaderProgram& shader = shaders_.program(ShaderId::SdfTextBatch);
     shader.use();
-    shader.setInt("u_texture", 0);
     shader.setFloat("u_time", shaderTimeSeconds_);
     shader.setFloat("u_effect_quality", effectQuality_);
-    const SdfFont* metrics = metricsFont();
-    const SdfFont& batchFont = sdfBatchFont_ != nullptr
-        ? *sdfBatchFont_
-        : (metrics != nullptr ? *metrics : emptyFace());
-    shader.setFloat("u_sdfEdge", batchFont.sdfEdge());
-    shader.setFloat("u_sdfSmoothing", std::max(0.003f, sdfBatchScale_ * 1.25f));
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, batchFont.texture().id());
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(sdfTextBatch_.size()));
+    shader.setFloat("u_sdfEdge", SdfFont::kSdfEdge);
+    constexpr const char* samplers[] = {"u_textures[0]", "u_textures[1]", "u_textures[2]", "u_textures[3]"};
+    static_assert(std::size(samplers) == std::tuple_size_v<decltype(sdfBatchAtlases_)>);
+    for (std::size_t slot = 0; slot < sdfBatchAtlasCount_; ++slot) {
+        shader.setInt(samplers[slot], static_cast<int>(slot));
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(slot));
+        glBindTexture(GL_TEXTURE_2D, sdfBatchAtlases_[slot]);
+    }
+    drawCompactQuads(RenderWork::Text, sdfTextBatch_.size());
     ++sdfBatchFlushes_;
-    glBindTexture(GL_TEXTURE_2D, 0);
+    ++renderMetrics_.batchBreaks[static_cast<std::size_t>(reason)];
+    for (std::size_t slot = 0; slot < sdfBatchAtlasCount_; ++slot) {
+        glActiveTexture(GL_TEXTURE0 + static_cast<GLenum>(slot));
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glActiveTexture(GL_TEXTURE0);
     glBindVertexArray(0);
 
     sdfTextBatch_.clear();
     sdfBatchActive_ = false;
-    sdfBatchFont_ = nullptr;
+    sdfBatchAtlasCount_ = 0;
 }
 
 void Renderer2D::drawSquare(float x, float y, float halfSize, float framebufferAspect, float red, float green, float blue) {
@@ -2607,10 +2893,10 @@ void Renderer2D::drawRect(
     }
 
     if (batchActive_) {
-        flushSpriteBatch();
+        flushSpriteBatch(BatchBreak::Pipeline);
     }
     if (rectBatchActive_) {
-        flushRectBatch();
+        flushRectBatch(BatchBreak::Pipeline);
     }
 
     glDisable(GL_BLEND);
@@ -2630,7 +2916,7 @@ void Renderer2D::drawRect(
     shader.setFloat("u_effect_quality", effectQuality_);
 
     glBindVertexArray(squareVao_->id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Immediate, 6);
     glBindVertexArray(0);
 }
 
@@ -2653,10 +2939,10 @@ void Renderer2D::drawRectAlpha(
     }
 
     if (batchActive_) {
-        flushSpriteBatch();
+        flushSpriteBatch(BatchBreak::Pipeline);
     }
     if (rectBatchActive_) {
-        flushRectBatch();
+        flushRectBatch(BatchBreak::Pipeline);
     }
 
     glEnable(GL_BLEND);
@@ -2677,7 +2963,7 @@ void Renderer2D::drawRectAlpha(
     shader.setFloat("u_effect_quality", effectQuality_);
 
     glBindVertexArray(squareVao_->id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Immediate, 6);
     glBindVertexArray(0);
 }
 
@@ -2693,6 +2979,13 @@ void Renderer2D::drawTexturedRect(
     float blue,
     float alpha) {
     drawSprite(x, y, halfWidth, halfHeight, framebufferAspect, texture, {0.0f, 0.0f, 1.0f, 1.0f}, red, green, blue, alpha);
+}
+
+void Renderer2D::drawTexturedRectRotated(
+    float x, float y, float halfWidth, float halfHeight, float angle,
+    float framebufferAspect, const Texture2D& texture, float alpha) {
+    drawTexturedQuad(x, y, halfWidth, halfHeight, framebufferAspect, texture,
+        {0.0f, 0.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 1.0f, alpha, angle);
 }
 
 bool Renderer2D::ensureBackdropTexture(int framebufferWidth, int framebufferHeight) {
@@ -2770,14 +3063,14 @@ bool Renderer2D::ensureShadowBuffers(int framebufferWidth, int framebufferHeight
     // Kept RGBA8: the shadow shader writes a vec4 coverage and a single-channel
     // attachment would discard the carried alpha; the bandwidth saving on the
     // world albedo/normal maps is where it matters.
-    if (!shadowMap_.create(targetW, targetH, RenderTargetFormat::Rgba8, 0)) {
+    if (!createTarget(RenderWork::ShadowSilhouette, shadowMap_, targetW, targetH)) {
         return false;
     }
-    if (!shadowBlur_.create(targetW, targetH, RenderTargetFormat::Rgba8, 0)) {
+    if (!createTarget(RenderWork::ShadowBlur, shadowBlur_, targetW, targetH)) {
         shadowMap_.destroy();
         return false;
     }
-    if (!shadowRaw_.create(targetW, targetH, RenderTargetFormat::Rgba8, 0)) {
+    if (!createTarget(RenderWork::ShadowSilhouette, shadowRaw_, targetW, targetH)) {
         shadowMap_.destroy();
         shadowBlur_.destroy();
         return false;
@@ -2804,9 +3097,9 @@ bool Renderer2D::captureBackbufferForBlur(int framebufferWidth, int framebufferH
         return false;
     }
 
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Target);
+    flushSdfTextBatch(BatchBreak::Target);
+    flushRectBatch(BatchBreak::Target);
 
     // Drain errors raised by earlier, unrelated draws: without this, a stale
     // error flag would fail this frame's capture and the glass panels would
@@ -2816,9 +3109,11 @@ bool Renderer2D::captureBackbufferForBlur(int framebufferWidth, int framebufferH
     }
 
     glBindTexture(GL_TEXTURE_2D, backdropTextureId_);
+    ++renderWork(RenderWork::Backdrop).textureCopies;
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, framebufferWidth, framebufferHeight);
     // Build the mip pyramid the frosted-glass shader samples: one driver-side
     // build replaces the old 81-tap convolution per panel pixel.
+    ++renderWork(RenderWork::Backdrop).mipmapBuilds;
     glGenerateMipmap(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, 0);
     if (glGetError() != GL_NO_ERROR) {
@@ -2854,9 +3149,9 @@ bool Renderer2D::drawCapturedBlurredRect(
         return false;
     }
 
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::Pipeline);
+    flushSdfTextBatch(BatchBreak::Pipeline);
+    flushRectBatch(BatchBreak::Pipeline);
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -2882,7 +3177,7 @@ bool Renderer2D::drawCapturedBlurredRect(
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, backdropTextureId_);
     glBindVertexArray(squareVao_->id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Backdrop, 6);
     glBindVertexArray(0);
     glBindTexture(GL_TEXTURE_2D, 0);
     const bool drawOk = glGetError() == GL_NO_ERROR;
@@ -2922,19 +3217,20 @@ bool Renderer2D::drawTexturedQuad(
     float red,
     float green,
     float blue,
-    float alpha) {
+    float alpha,
+    float angle) {
     if (!hasDeviceResources() || !texture.valid() || halfWidth <= 0.0f || halfHeight <= 0.0f) {
         return false;
     }
 
     if (rectBatchActive_) {
-        flushRectBatch();
+        flushRectBatch(BatchBreak::Pipeline);
     }
 
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    const float vertices[] = {
+    float vertices[] = {
         -1.0f, -1.0f, 0.0f, uv.u0, uv.v1,
          1.0f, -1.0f, 0.0f, uv.u1, uv.v1,
          1.0f,  1.0f, 0.0f, uv.u1, uv.v0,
@@ -2943,10 +3239,21 @@ bool Renderer2D::drawTexturedQuad(
          1.0f,  1.0f, 0.0f, uv.u1, uv.v0,
         -1.0f,  1.0f, 0.0f, uv.u0, uv.v0,
     };
+    if (angle != 0.0f) {
+        const float cosine = std::cos(angle);
+        const float sine = std::sin(angle);
+        for (int vertex = 0; vertex < 6; ++vertex) {
+            float* position = vertices + vertex * 5;
+            const float ox = position[0] * halfWidth;
+            const float oy = position[1] * halfHeight;
+            position[0] = (ox * cosine - oy * sine) / halfWidth;
+            position[1] = (ox * sine + oy * cosine) / halfHeight;
+        }
+    }
 
     glBindVertexArray(texturedVao_->id());
     glBindBuffer(GL_ARRAY_BUFFER, texturedVbo_->id());
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_DYNAMIC_DRAW);
+    uploadVertexData(RenderWork::Immediate, sizeof(vertices), vertices);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), nullptr);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), reinterpret_cast<void*>(3 * sizeof(float)));
@@ -2975,28 +3282,53 @@ bool Renderer2D::drawTexturedQuad(
     shader.setFloat("u_fogDensity", fogDensity_);
     shader.setVec2("u_fogCenter", fogCenterX_, fogCenterY_);
     shader.setVec2("u_fogWorldScale", fogWorldScaleX_, fogWorldScaleY_);
+    shader.setVec4("u_localFogBounds", localFogBounds_[0], localFogBounds_[1],
+        localFogBounds_[2], localFogBounds_[3]);
+    shader.setVec2("u_localFog", localFogFeather_, localFogStrength_);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture.id());
-    glDrawArrays(GL_TRIANGLES, 0, 6);
+    drawTriangles(RenderWork::Immediate, 6);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray(0);
     return true;
 }
 
+void Renderer2D::flushPendingBatches(BatchBreak reason) {
+    if (batchActive_) {
+        flushSpriteBatch(reason);
+    }
+    if (rectBatchActive_) {
+        flushRectBatch(reason);
+    }
+    if (sdfBatchActive_) {
+        flushSdfTextBatch(reason);
+    }
+}
+
+void Renderer2D::flushBeforeScissorChange() {
+    const bool resumeSprites = batchActive_;
+    const bool resumeRects = rectBatchActive_;
+    flushPendingBatches(BatchBreak::Scissor);
+    batchActive_ = resumeSprites;
+    rectBatchActive_ = resumeRects;
+}
+
 void Renderer2D::setScissorRect(int x, int y, int width, int height) {
+    flushBeforeScissorChange();
     glEnable(GL_SCISSOR_TEST);
     glScissor(x, y, width, height);
 }
 
 void Renderer2D::clearScissor() {
+    flushBeforeScissorChange();
     glDisable(GL_SCISSOR_TEST);
 }
 
 void Renderer2D::endFrame() {
-    flushSpriteBatch();
-    flushSdfTextBatch();
-    flushRectBatch();
+    flushSpriteBatch(BatchBreak::EndFrame);
+    flushSdfTextBatch(BatchBreak::EndFrame);
+    flushRectBatch(BatchBreak::EndFrame);
     // Safety net for an unbalanced beginTextBatch(): never leak the
     // suspension into the next frame.
     sdfFlushSuspended_ = false;
@@ -3098,7 +3430,10 @@ void Renderer2D::drawText(
     float red,
     float green,
     float blue,
-    float alpha) {
+    float alpha,
+    const TextRotation* rotation,
+    float tracking,
+    std::optional<FontRole> role) {
     if (text == nullptr || *text == '\0') {
         return;
     }
@@ -3130,7 +3465,6 @@ void Renderer2D::drawText(
     // tiny SDF submissions — and on Android each of those re-specified a
     // buffer the GPU was still reading, so the Adreno driver allocated a new
     // store and memmoved it per string (150 ms a frame in the world HUD).
-    const SdfFont* activeFont = sdfFlushSuspended_ ? sdfBatchFont_ : nullptr;
 
     // ONE scale for the whole string, taken from the metric face. Scaling each
     // glyph by its own face made a line mixed from two faces (a Chinese label
@@ -3143,50 +3477,58 @@ void Renderer2D::drawText(
     const float lineMinScale = lineMetricFace != nullptr
         ? uiScaleToSdfScale(kMinimumReadableScale, *lineMetricFace)
         : kMinimumReadableScale;
+    const float smoothing = std::max(0.003f, std::max(lineScale, lineMinScale) * 1.25f);
 
+    const FontRole actualRole = role.value_or(textRole_);
+    const SdfFont* previousFont = nullptr;
+    std::uint32_t previousCodepoint = 0;
     for (const char* current = text; *current != '\0'; ) {
         std::uint32_t codepoint = 0;
         if (!decodeUtf8(current, codepoint)) {
             break;
         }
-        if (codepoint == '\n' || codepoint == '\r') {
+        if (isInvisibleTextControl(codepoint)) {
             continue;
         }
 
-        const SdfFont& font = fontForCodepoint(codepoint);
-        if (&font != activeFont) {
-            flushSdfTextBatch();
-            activeFont = &font;
-            sdfBatchFont_ = activeFont;
-            beginSdfTextBatch(framebufferAspect);
-        }
-
+        const SdfFont& font = fontForCodepoint(codepoint, actualRole);
         const float sdfScale = lineScale;
-        sdfBatchScale_ = std::max(lineScale, lineMinScale);
 
         const SdfGlyph& glyph = font.glyph(codepoint);
         if (!glyph.valid) {
             continue;
         }
 
+        if (previousFont == &font) {
+            cursorX += font.kerning(previousCodepoint, codepoint) * sdfScale * tracking;
+        }
+        previousFont = &font;
+        previousCodepoint = codepoint;
         if (glyph.width > 0.0f && glyph.height > 0.0f) {
+            if (sdfBatchActive_ && sdfBatchAspect_ != framebufferAspect) {
+                flushSdfTextBatch(BatchBreak::Aspect);
+            }
+            if (!sdfBatchActive_) {
+                beginSdfTextBatch(framebufferAspect);
+            }
             const float width = glyph.width * sdfScale;
             const float height = glyph.height * sdfScale;
             const float centerX = cursorX + (glyph.xoff + glyph.width * 0.5f) * sdfScale;
             const float centerY = baselineY - (glyph.yoff + glyph.height * 0.5f) * sdfScale;
-            enqueueSdfGlyph(centerX, centerY, width * 0.5f, height * 0.5f, glyph.uv, red, green, blue, alpha);
+            enqueueSdfGlyph(centerX, centerY, width * 0.5f, height * 0.5f,
+                glyph.uv, red, green, blue, alpha, smoothing, font.texture(glyph.page).id(), rotation);
         }
 
         if (glyph.advance > 0.0f) {
-            cursorX += glyph.advance * sdfScale * font.letterSpacing();
+            cursorX += glyph.advance * sdfScale * font.letterSpacing() * tracking;
         }
     }
 
     // Inside a beginTextBatch()/endTextBatch() scope the caller owns the
     // flush: skip it here so consecutive strings share one SDF submission
-    // (font switches still flush mid-string via the loop above).
+    // (a batch can share up to four atlas textures).
     if (!sdfFlushSuspended_) {
-        flushSdfTextBatch();
+        flushSdfTextBatch(BatchBreak::Explicit);
     }
 
     if (restoreRectBatch) {
@@ -3203,15 +3545,16 @@ void Renderer2D::drawTextAligned(
     float framebufferAspect,
     float red,
     float green,
-    float blue) {
-    const TextMetrics metrics = measureText(text, scale);
+    float blue,
+    std::optional<FontRole> role) {
+    const TextMetrics metrics = measureText(text, scale, 1.0f, role);
     float x = anchorX;
     if (align == TextAlign::Center) {
         x -= metrics.width * 0.5f;
     } else if (align == TextAlign::Right) {
         x -= metrics.width;
     }
-    drawText(text.c_str(), x, y, scale, framebufferAspect, red, green, blue);
+    drawText(text.c_str(), x, y, scale, framebufferAspect, red, green, blue, 1.0f, nullptr, 1.0f, role);
 }
 
 void Renderer2D::drawTextInWidth(
@@ -3224,27 +3567,33 @@ void Renderer2D::drawTextInWidth(
     float framebufferAspect,
     float red,
     float green,
-    float blue) {
-    drawTextAligned(text, anchorX, y, fitTextScale(text, preferredScale, maxWidth), align, framebufferAspect, red, green, blue);
+    float blue,
+    std::optional<FontRole> role) {
+    const float scale = fitTextScale(text, preferredScale, maxWidth, 1.0f, role);
+    drawTextAligned(text, anchorX, y, scale, align, framebufferAspect, red, green, blue, role);
 }
 
-TextMetrics Renderer2D::measureText(const std::string& text, float scale) const {
+TextMetrics Renderer2D::measureText(const std::string& text, float scale, float tracking,
+    std::optional<FontRole> role) const {
     if (!hasAnySdfFont() || text.empty()) {
         return {};
     }
 
     float width = 0.0f;
+    const FontRole actualRole = role.value_or(textRole_);
+    const SdfFont* previousFont = nullptr;
+    std::uint32_t previousCodepoint = 0;
     const char* cursor = text.c_str();
     while (*cursor != '\0') {
         std::uint32_t codepoint = 0;
         if (!decodeUtf8(cursor, codepoint)) {
             break;
         }
-        if (codepoint == '\n' || codepoint == '\r') {
+        if (isInvisibleTextControl(codepoint)) {
             continue;
         }
 
-        const SdfFont& font = fontForCodepoint(codepoint);
+        const SdfFont& font = fontForCodepoint(codepoint, actualRole);
         if (!font.valid()) {
             continue;
         }
@@ -3254,10 +3603,17 @@ TextMetrics Renderer2D::measureText(const std::string& text, float scale) const 
         const SdfFont* metricFace = metricsFont();
         const float sdfScale = metricFace != nullptr ? uiScaleToSdfScale(scale, *metricFace) : scale;
         const SdfGlyph& glyph = font.glyph(codepoint);
-        if (!glyph.valid || glyph.advance <= 0.0f) {
+        if (!glyph.valid) {
             continue;
         }
-        width += glyph.advance * sdfScale * font.letterSpacing();
+        if (previousFont == &font) {
+            width += font.kerning(previousCodepoint, codepoint) * sdfScale * tracking;
+        }
+        previousFont = &font;
+        previousCodepoint = codepoint;
+        if (glyph.advance > 0.0f) {
+            width += glyph.advance * sdfScale * font.letterSpacing() * tracking;
+        }
     }
 
     return {
@@ -3274,12 +3630,13 @@ float Renderer2D::estimateTextWidth(const std::string& text, float uiScale) cons
     return SdfFont::estimatedUiTextWidth(text, uiScale);
 }
 
-float Renderer2D::fitTextScale(const std::string& text, float preferredScale, float maxWidth) const {
+float Renderer2D::fitTextScale(const std::string& text, float preferredScale, float maxWidth, float tracking,
+    std::optional<FontRole> role) const {
     if (text.empty() || maxWidth <= 0.0f) {
         return preferredScale;
     }
 
-    const float preferredWidth = measureText(text, preferredScale).width;
+    const float preferredWidth = measureText(text, preferredScale, tracking, role).width;
     if (preferredWidth <= maxWidth) {
         return preferredScale;
     }
@@ -3346,7 +3703,7 @@ void Renderer2D::initializeBatchMesh() {
     glBindBuffer(GL_ARRAY_BUFFER, batchVbo_->id());
     glBufferData(
         GL_ARRAY_BUFFER,
-        static_cast<GLsizeiptr>(kMaxBatchVertices * sizeof(BatchVertex)),
+        static_cast<GLsizeiptr>(kMaxCompactVertices * sizeof(BatchVertex)),
         nullptr,
         GL_DYNAMIC_DRAW);
 
@@ -3382,6 +3739,55 @@ void Renderer2D::initializeBatchMesh() {
     glEnableVertexAttribArray(11);
     glVertexAttribPointer(12, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(BatchVertex, transitionMode)));
     glEnableVertexAttribArray(12);
+    // Step edges (4 bits per side). Defaults to 0 in every aggregate that does
+    // not name it, so the rect and SDF sinks pay nothing for the attribute.
+    glVertexAttribPointer(13, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(BatchVertex, heightEdges)));
+    glEnableVertexAttribArray(13);
+    // Settled snow on this surface (attribute 14). Its own slot because the
+    // packed float next to it is exactly full.
+    glVertexAttribPointer(14, 1, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(offsetof(BatchVertex, snow)));
+    glEnableVertexAttribArray(14);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindVertexArray(0);
+}
+
+void Renderer2D::initializeCompactQuadStreams() {
+    static_assert(kMaxCompactVertices <= std::size_t{1} + std::numeric_limits<std::uint16_t>::max());
+    quadElementBuffer_ = std::make_unique<VertexBuffer>();
+    std::vector<std::uint16_t> indices;
+    indices.reserve(kMaxCompactVertices / 4 * std::size(kQuadIndices));
+    for (std::size_t vertex = 0; vertex < kMaxCompactVertices; vertex += 4) {
+        for (const auto corner : kQuadIndices) {
+            indices.push_back(static_cast<std::uint16_t>(vertex + corner));
+        }
+    }
+    const auto initialize = [this](QuadStream& stream) {
+        stream.vao = std::make_unique<VertexArray>();
+        stream.vbo = std::make_unique<VertexBuffer>();
+        glBindVertexArray(stream.vao->id());
+        glBindBuffer(GL_ARRAY_BUFFER, stream.vbo->id());
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, quadElementBuffer_->id());
+    };
+
+    initialize(rectStream_);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indices.size() * sizeof(indices[0])),
+        indices.data(), GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(RectVertex), nullptr);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(RectVertex), reinterpret_cast<void*>(offsetof(RectVertex, r)));
+    glEnableVertexAttribArray(2);
+
+    initialize(sdfStream_);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(SdfVertex), nullptr);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(SdfVertex), reinterpret_cast<void*>(offsetof(SdfVertex, u)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(SdfVertex), reinterpret_cast<void*>(offsetof(SdfVertex, r)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(SdfVertex), reinterpret_cast<void*>(offsetof(SdfVertex, smoothing)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(4, 1, GL_FLOAT, GL_FALSE, sizeof(SdfVertex), reinterpret_cast<void*>(offsetof(SdfVertex, atlasSlot)));
+    glEnableVertexAttribArray(4);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindVertexArray(0);
 }
@@ -3395,7 +3801,7 @@ void Renderer2D::initializePolygonShadowMesh() {
     glBindBuffer(GL_ARRAY_BUFFER, polygonShadowVbo_->id());
     glBufferData(
         GL_ARRAY_BUFFER,
-        static_cast<GLsizeiptr>(kMaxBatchVertices * sizeof(PolygonShadowVertex)),
+        static_cast<GLsizeiptr>(kMaxPolygonShadowVertices * sizeof(PolygonShadowVertex)),
         nullptr,
         GL_DYNAMIC_DRAW);
 

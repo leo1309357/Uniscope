@@ -8,9 +8,18 @@
 #include "GlCompat.h"
 
 #if defined(__ANDROID__)
+#include "uniscope/d2/GlResourceContext.h"
+
+#include <EGL/egl.h>
 #include <cstring>
 
 namespace uniscope::d2 {
+
+thread_local std::uint64_t glContextGeneration = 0;
+
+bool hasCurrentGlContext() {
+    return eglGetCurrentContext() != EGL_NO_CONTEXT;
+}
 
 namespace {
 int gAnisotropyCached = -1; // -1 unknown, 0 no, 1 yes

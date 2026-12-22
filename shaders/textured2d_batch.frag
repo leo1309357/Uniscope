@@ -11,9 +11,15 @@ in vec2 vAnchor;
 in vec4 vDetail;         // x=scale, y=strength, z=offsetU, w=offsetV
 in float vMaterialFlags;
 in float vOccluded;      // how much of this sprite is under casters, 0..1
-in vec4 vTransition;     // layer, axis / base side mask, jitter, tangent origin
+in vec4 vTransition;     // terrain transition, or pose cosine/sine, mirror and flash
 // Building texture array layer index. >=0 means sample from u_building_array.
 in float vBuildingArrayLayer;
+// Step (height) edges: 4 bits per side, N/E/S/W low to high. See
+// applyHeightEdges below for the encoding.
+in float vHeightEdges;
+// Settled snow on this surface, 0..1. Zero on everything that is not open
+// ground; see the snow block in main().
+in float vSnow;
 out vec4 FragColor;
 
 #include "lib/common.glsl"
@@ -39,10 +45,17 @@ uniform int u_has_building_array;
 // camera moves and the surface reads as flicker. The world passes the clip
 // position of the world origin, a character passes its own.
 uniform vec2 u_detail_origin;
+// The snow layer over the open ground.
+// x = how much of the ground the season has covered (0..1)
+// y = world tiles per viewport unit (the world scale of the noise field)
+// z = the size of one drift, in tiles (as a frequency: 1 / tiles)
+// w = how soft the edge of the snow is
+uniform vec4 u_snow;
 uniform float u_time;
 uniform float u_effect_quality;
 uniform float u_aspect;
 uniform vec2 u_light_direction;
+uniform vec2 u_character_light; // elevation and intensity, both 0..1
 uniform vec3 u_ambient_color;
 uniform float u_ambient_intensity;
 uniform sampler2D u_shadow_texture;
@@ -69,6 +82,8 @@ uniform vec3 u_fogColor;
 uniform float u_fogDensity;
 uniform vec2 u_fogCenter;
 uniform vec2 u_fogWorldScale;
+uniform vec4 u_localFogBounds; // clip centre and world half extents
+uniform vec2 u_localFog;       // world-unit edge feather and strength
 // Aerial perspective lowers contrast with distance before shifting hue toward
 // the atmosphere colour: fragments first collapse toward their own luminance
 // by this fraction of the fog factor, then mix toward u_fogColor.
@@ -89,6 +104,9 @@ const float kKindFoliage  = 5.0;
 const float kKindFabric   = 6.0;
 const float kKindShadow   = 7.0;
 const float kKindBuilding = 8.0;
+const float kKindCharacterMatte = 9.0;
+const float kKindCharacterFabric = 10.0;
+const float kKindCharacterMetal = 11.0;
 
 const int kTransitionBase = 1;
 const int kTransitionFarOnNear = 2;
@@ -163,6 +181,64 @@ uniform float u_edge_tint_strength;
 
 vec3 edgeStyle(int category) {
     return u_edge_style[category];
+}
+
+// ---- Step (height) edges ----------------------------------------------------
+//
+// The ground's height steps, one side per quad, packed 4 bits per side in
+// N/E/S/W order:
+//
+//   0        nothing on this side
+//   1..4     sunlit lip, 1..4 px wide   (this quad is the HIGH side)
+//   5..9     shadow lip, 1..5 px wide   (this quad is the LOW side)
+//
+// Two directions rather than one because a step has two quads: the high tile
+// carries the light catching its edge and the low tile the shade under it,
+// and each quad only describes its own side (see game::stepEdgeCode).
+//
+// Widths are pixels, converted with the quad's own texel size, so a 1 px lip is
+// one pixel at any zoom - the quad version this replaces could only fake that
+// with a tinted copy of the tile, one extra sprite per side of every step
+// (about 1.8x the ground quads in the lowlands).
+//
+// `quadPixel` is the caller's fwidth-based texel size in local units.
+//
+// The gains are roughly double the tint multipliers the quad bands used
+// (1.10 / 0.78), because a band here is a linear ramp from full strength at
+// the edge to zero at its width: its average over the band is half, and the
+// same peak would read half as deep.
+const float kHeightLip = 0.18;      // albedo gain on the lit side
+const float kHeightShadow = 0.40;   // albedo drop on the shade side
+
+void applyHeightEdges(inout vec3 color, float quadPixel) {
+    int mask = int(vHeightEdges + 0.5);
+    if (mask == 0) {
+        return;
+    }
+    vec2 local01 = clamp(vLocal * 0.5 + 0.5, 0.0, 1.0);
+    float dN = 1.0 - local01.y;
+    float dE = 1.0 - local01.x;
+    float dS = local01.y;
+    float dW = local01.x;
+    float lip = 0.0;
+    float shade = 0.0;
+    for (int side = 0; side < 4; ++side) {
+        int code = (mask >> (side * 4)) & 0xF;
+        if (code == 0) {
+            continue;
+        }
+        float d = side == 0 ? dN : (side == 1 ? dE : (side == 2 ? dS : dW));
+        bool lit = code <= 4;
+        float widthPixels = lit ? float(code) : float(code - 4);
+        float band = clamp(1.0 - d / max(widthPixels * quadPixel, 1e-5), 0.0, 1.0);
+        if (lit) {
+            lip = max(lip, band);
+        } else {
+            shade = max(shade, band);
+        }
+    }
+    color *= 1.0 + kHeightLip * lip;
+    color *= 1.0 - kHeightShadow * shade;
 }
 
 // The chroma a boundary picks up from the material on the far side of it, as a
@@ -661,11 +737,49 @@ void buildingMaterialResponse(
         * (kBuildingLampAlbedoFloor + kBuildingLampAlbedoRange * albedoLuma);
 }
 
+#include "lib/character_material.glsl"
+
+vec3 applySceneAtmosphere(vec3 color) {
+    vec2 delta = (vAnchor - u_fogCenter) * vec2(u_aspect, 1.0);
+    vec2 worldDelta = delta / u_fogWorldScale;
+    if (u_fogDensity > 0.0001) {
+        float fogDist = length(worldDelta);
+        float fogFactor = clamp(1.0 - exp(-fogDist * fogDist * u_fogDensity * u_fogDensity), 0.0, 1.0);
+        float fogLuma = dot(color, vec3(0.299, 0.587, 0.114));
+        color = mix(color, vec3(fogLuma), fogFactor * kFogDesaturate);
+        color = mix(color, u_fogColor, fogFactor);
+    }
+    if (u_localFog.y > 0.0001) {
+        vec2 localWorld = (vAnchor - u_localFogBounds.xy) * vec2(u_aspect, 1.0) / u_fogWorldScale;
+        vec2 beyond = max(abs(localWorld) - u_localFogBounds.zw, vec2(0.0));
+        float bank = 1.0 - smoothstep(0.0, u_localFog.x, length(beyond));
+        if (bank > 0.0) {
+            vec2 drift = localWorld * vec2(0.075, 0.21) + vec2(u_time * 0.06, u_time * 0.015);
+            float density = mix(0.075, 0.115, valueNoise(drift));
+            float distanceFog = 1.0 - exp(-density * dot(worldDelta, worldDelta));
+            float strength = smoothstep(0.0, 1.0, u_localFog.y);
+            color = mix(color, u_fogColor, bank * strength * mix(0.13, 0.98, distanceFog));
+        }
+    }
+    if (u_vignette > 0.0001) {
+        float vig = smoothstep(0.45, 1.35, length(delta));
+        color *= 1.0 - u_vignette * vig;
+    }
+    return color;
+}
+
 void main() {
     float quality = clamp(u_effect_quality, 0.0, 1.0);
     float kind = vMaterialParams.x;
     float wetness = clamp(vMaterialParams.y, 0.0, 1.0);
     float emissive = clamp(vMaterialParams.z, 0.0, 1.0);
+    float characterKind = floor(kind + 0.5);
+    if (characterKind >= kKindCharacterMatte && characterKind <= kKindCharacterMetal) {
+        vec4 sprite = texture(u_texture, vTexCoord);
+        vec3 color = shadeCharacter(sprite.rgb, characterKind, wetness, emissive, quality);
+        FragColor = vec4(toneMap(applySceneAtmosphere(color)), sprite.a * vColor.a);
+        return;
+    }
     // Fraction of this fragment the corner shapes keep. A ground tile yields
     // alpha at the corners it gives up, and the corner patch drawn underneath it
     // shows through, so the pair composites as a clean lerp between two opaque
@@ -687,6 +801,48 @@ void main() {
     bool isEmissive = abs(kind - kKindEmissive) < 0.5;
     bool isFoliage = abs(kind - kKindFoliage) < 0.5;
     bool isFabric = abs(kind - kKindFabric) < 0.5;
+
+    // ---- Settled snow over the open ground --------------------------------
+    //
+    // Winter lays snow on the ground, and the edge of that snow has to be a
+    // line in the WORLD rather than a tile edge: a field that changed at the
+    // tile lattice reads as square patches of white on a grid, which is the
+    // one thing this renderer exists to avoid. So the coverage mask comes from
+    // a value noise field sampled at the fragment's world position - the same
+    // anchoring the detail layer uses - and neighbouring tiles agree about
+    // where the snow runs because they read the same field.
+    //
+    // u_snow.x is the season's business: it lowers the threshold the field is
+    // compared against, so more snow means the bare patches shrink and then
+    // disappear. vSnow is the surface's own willingness to hold snow, and it
+    // is 0 on walls, props and water - only the open ground carries any.
+    float snowCover = 0.0;
+    float snowField = 0.0;
+    if (vSnow > 0.001 && u_snow.x > 0.001) {
+        // World position in TILES, so a drift is the same size on the ground
+        // whether the camera is zoomed in or out. The field is stretched along
+        // one axis because snow drifts are: a round blob of snow reads as a
+        // stain, a long one reads as something the wind left.
+        vec2 worldTiles = (vAnchor - u_detail_origin) * vec2(u_aspect, 1.0) * u_snow.y;
+        vec2 driftUv = worldTiles * vec2(0.72, 1.28) * u_snow.z;
+        float drift = valueNoise(driftUv);
+        float grain = valueNoise(driftUv * 3.1 + 19.7);
+        snowField = drift * 0.72 + grain * 0.28;
+        // Value noise clusters hard around its middle, and a narrow field
+        // means the snow either covers everything or nothing - which is how a
+        // snowfield ends up looking like a sheet of paper. Spreading the field
+        // out is what gives the cover something to be uneven about.
+        snowField = clamp((snowField - 0.5) * 1.75 + 0.5, 0.0, 1.0);
+        // The threshold falls as the season covers the ground. At full cover
+        // it sits above zero, so the lowest dips of the field still show the
+        // ground through: a snowfield with no bare patch in it reads as paper.
+        float threshold = 1.0 - u_snow.x * 0.96;
+        float mask = smoothstep(threshold - u_snow.w, threshold + u_snow.w, snowField);
+        snowCover = mask * vSnow;
+    }
+    // Snow is dry: the water film of a rained-on surface has no say under it.
+    wetFilm *= (1.0 - snowCover);
+
     // Packed float layout: flags 0-1, per-tile corner style 2-7, side treatments
     // 8-15, corner shapes 16-23. Every integer through 24 bits is exact in float.
     int packedFlags = int(vMaterialFlags + 0.5);
@@ -714,6 +870,22 @@ if (isWater && vFrameBlend > 0.0) {
     }
     texelColor.rgb = mix(texelColor.rgb, nextSample.rgb, clamp(vFrameBlend, 0.0, 1.0));
 }
+    // Snow replaces the surface's ALBEDO, not its lighting: the tint, the
+    // sun, the shadow and the fog still apply to it, which is what makes the
+    // snow sit in the scene rather than on top of it.
+    if (snowCover > 0.001) {
+        // The albedo of the atlas' own snow ground (226, 234, 244), with a
+        // little shading from the same field so a drift is not one flat sheet.
+        vec3 snow = vec3(0.886, 0.918, 0.957) * (0.90 + 0.10 * snowField);
+        // The ground's own FORM reads faintly through the snow: the cobbles
+        // of a street and the tufts of a meadow are still under it. Without
+        // this the snow replaces the surface completely and a snowfield
+        // reads as a sheet of paper rather than as snow over ground.
+        float groundLuma = dot(texelColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float form = clamp(0.5 + (groundLuma - 0.42) * 1.7, 0.0, 1.0);
+        snow *= 0.90 + 0.20 * form;
+        texelColor.rgb = mix(texelColor.rgb, snow, snowCover);
+    }
 
     // The low half draws the far material over the near tile; the high half
     // draws the near material over the far tile. Both evaluate the SAME far
@@ -825,7 +997,10 @@ if (isWater && vFrameBlend > 0.0) {
             vec4 detail = texture(u_detail_texture, vec3(detailUv, layer));
             float relief = 0.96 + detail.b * 0.08;
             float macro = 0.97 + detail.a * 0.06;
-            float reliefStrength = detailStrength * mix(1.0, 0.28, wetFilm);
+            // Snow keeps a little of the ground's breakup - it is what stops
+            // a white field reading as a sheet of paper - but most of the
+            // tooth belongs to the ground underneath and goes under the snow.
+            float reliefStrength = detailStrength * mix(1.0, 0.28, wetFilm) * mix(1.0, 0.25, snowCover);
             color *= mix(1.0, relief, reliefStrength);
             color *= mix(1.0, macro, detailStrength * mix(0.40, 0.85, wetFilm));
         }
@@ -842,22 +1017,7 @@ if (isWater && vFrameBlend > 0.0) {
         color += u_ambient_color * u_ambient_intensity
             * mix(1.0, shadow, kShadowAmbientRate);
 
-        // Environment fog
-        if (u_fogDensity > 0.0001) {
-            vec2 fogVec = (vAnchor - u_fogCenter) * vec2(u_aspect, 1.0) / u_fogWorldScale;
-            float fogDist = length(fogVec);
-            float fogFactor = clamp(1.0 - exp(-fogDist * fogDist * u_fogDensity * u_fogDensity), 0.0, 1.0);
-            float fogLuma = dot(color, vec3(0.299, 0.587, 0.114));
-            color = mix(color, vec3(fogLuma), fogFactor * kFogDesaturate);
-            color = mix(color, u_fogColor, fogFactor);
-        }
-
-        // Gameplay vignette
-        if (u_vignette > 0.0001) {
-            vec2 vigVec = (vAnchor - u_fogCenter) * vec2(u_aspect, 1.0);
-            float vig = smoothstep(0.45, 1.35, length(vigVec));
-            color *= 1.0 - u_vignette * vig;
-        }
+        color = applySceneAtmosphere(color);
 
         // Per-side material boundary (edge bands + corner patches)
         if (edgeSides != 0 || cornerShapes != 0) {
@@ -976,6 +1136,7 @@ if (isWater && vFrameBlend > 0.0) {
         }
 
         // Tonemap and output
+        applyHeightEdges(color, quadPixel);
         FragColor = vec4(toneMap(color), texelColor.a * vColor.a * cornerCoverage);
         return;
     }
@@ -1054,14 +1215,19 @@ if (isWater && vFrameBlend > 0.0) {
         // silhouette of the ground survives, its tooth does not.
         float relief = 0.96 + detail.b * 0.08;
         float macro = 0.97 + detail.a * 0.06;
-        float reliefStrength = detailStrength * mix(1.0, 0.28, wetFilm);
+        float reliefStrength = detailStrength * mix(1.0, 0.28, wetFilm) * (1.0 - snowCover);
         color *= mix(1.0, relief, reliefStrength);
-        color *= mix(1.0, macro, detailStrength * mix(isFoliage ? 0.65 : 0.40, 0.85, wetFilm));
+        color *= mix(1.0, macro, detailStrength * mix(isFoliage ? 0.65 : 0.40, 0.85, wetFilm) * (1.0 - snowCover));
         // The relief the light sees is the relief that is still above the water,
         // so the tangent normal is flattened by the same factor as the albedo
         // modulation rather than staying fully detailed under a smooth surface.
+        // Snow is the other such surface: it has no tooth of its own, so the
+        // ground's micro relief flattens out under it too.
         vec3 layerNormal = normalize(vec3((detail.rg * 2.0 - 1.0) * 0.75, 1.0));
-        detailNormal = normalize(mix(layerNormal, vec3(0.0, 0.0, 1.0), wetFilm * 0.55));
+        detailNormal = normalize(mix(
+            layerNormal,
+            vec3(0.0, 0.0, 1.0),
+            clamp(wetFilm * 0.55 + snowCover, 0.0, 1.0)));
     } else if (wetFilm > 0.001) {
         // No detail layer for this material, but it is wet: the surface is still
         // smoother than a dry one would be, and the volumetric normal is the only
@@ -1255,7 +1421,7 @@ if (isWater && vFrameBlend > 0.0) {
         // completely untouched: a side is one tile long and two corner radii do
         // not add up to it, so at any point on the run at least one end still
         // reports full strength. Measured, the water and rock band checks in
-        // Reverseworks.RenderSmoke are unchanged by this - which is the point,
+        // Eraphanis.RenderSmoke are unchanged by this - which is the point,
         // since they exist to pin the straight-run profile.
         vec2 dNE = vec2(dE, dN);
         vec2 dSE = vec2(dE, dS);
@@ -1375,6 +1541,14 @@ if (isWater && vFrameBlend > 0.0) {
         color += vec3(0.055, 0.052, 0.044) * lip * bevel * 2.0 * litSide;
     }
 
+    // ---- Step (height) edges ----------------------------------------------
+    // Drawn where the ground steps up or down, one side per quad: the HIGH
+    // tile carries a sunlit lip, the LOW tile a shadow. Before ambient and fog,
+    // because both are albedo modulation - the same place the quad-based bands
+    // they replace used to sit, and the place that keeps them from lifting the
+    // night fill.
+    applyHeightEdges(color, quadPixel);
+
     // Shadow quads are rendered into the screen-space shadow map in a
     // separate pass; they should not appear in the main lit pass.
     if (abs(kind - kKindShadow) < 0.5) {
@@ -1431,25 +1605,7 @@ if (isWater && vFrameBlend > 0.0) {
     // drops before the hue shift. Applied pre-tonemap so fogged fragments roll
     // into the highlight shoulder like the rest of the frame instead of
     // clipping past it.
-    if (u_fogDensity > 0.0001) {
-        vec2 fogVec = (vAnchor - u_fogCenter) * vec2(u_aspect, 1.0) / u_fogWorldScale;
-        float fogDist = length(fogVec);
-        float fogFactor = clamp(1.0 - exp(-fogDist * fogDist * u_fogDensity * u_fogDensity), 0.0, 1.0);
-        float fogLuma = dot(color, vec3(0.299, 0.587, 0.114));
-        color = mix(color, vec3(fogLuma), fogFactor * kFogDesaturate);
-        color = mix(color, u_fogColor, fogFactor);
-    }
-
-    // ---- Gameplay vignette -------------------------------------------------
-    // Same radial metric as the fog above, so the focus sits on the player by
-    // construction rather than on wherever a second center would drift to.
-    // Runs after fog (darkens the haze too) and before tonemap (rolls into
-    // the highlight shoulder instead of clipping past it).
-    if (u_vignette > 0.0001) {
-        vec2 vigVec = (vAnchor - u_fogCenter) * vec2(u_aspect, 1.0);
-        float vig = smoothstep(0.45, 1.35, length(vigVec));
-        color *= 1.0 - u_vignette * vig;
-    }
+    color = applySceneAtmosphere(color);
 
     FragColor = vec4(toneMap(color), texelColor.a * vColor.a * cornerCoverage);
 }

@@ -30,6 +30,8 @@ public:
     // Blends into `clip` over `blendSeconds`. A non-positive duration is a
     // hard switch.
     void crossFade(const AnimationClip2D* clip, float blendSeconds);
+    // Interrupts from the actual posed skeleton, including applied overlays.
+    void crossFadeFromCurrentPose(const AnimationClip2D* clip, float blendSeconds);
 
     float blend() const { return blend_; }
     bool blending() const { return blending_; }
@@ -61,12 +63,15 @@ private:
     const AnimationClip2D* previous_ = nullptr;
     float time_ = 0.0f;
     float previousTime_ = 0.0f;
+    float previousTimeScale_ = 1.0f;
     float blend_ = 1.0f;
     float blendRate_ = 0.0f;
     float timeScale_ = 1.0f;
     bool blending_ = false;
     std::vector<float> clipX_, clipY_, clipRot_, clipScaleX_, clipScaleY_;
     std::vector<float> prevX_, prevY_, prevRot_, prevScaleX_, prevScaleY_;
+    std::vector<BoneBind2D> sampledPose_;
+    std::vector<BoneBind2D> fadeSource_;
 };
 
 } // namespace uniscope::d2

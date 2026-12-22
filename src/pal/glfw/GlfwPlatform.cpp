@@ -37,6 +37,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// windows.h defines min/max as macros unless this is set, which breaks every
+// std::min/std::max in this file.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <shellapi.h>
 #endif
@@ -123,7 +128,10 @@ public:
 
     void beginInputFrame() override;
     void clearFrameEdges() override;
+    const std::vector<int>& keyPresses() const override { return keyPresses_; }
     bool isKeyPressed(int key) const override;
+    bool isGamepadAPressed() const override;
+    GamepadState gamepadState() const override;
     const PointerState& pointer() const override { return pointer_; }
     int touchContactCount() const override { return 0; }
     const TouchContact* touchContacts() const override { return nullptr; }
@@ -188,6 +196,7 @@ private:
     bool captureKeys_ = false;
     int capturedKey_ = -1;
     std::string typedText_;
+    std::vector<int> keyPresses_;
     bool backspacePressed_ = false;
     PointerState pointer_{};
 };
@@ -291,6 +300,40 @@ bool GlfwWindowBackend::isKeyPressed(int key) const {
     return window_ != nullptr && glfwGetKey(window_, key) == GLFW_PRESS;
 }
 
+bool GlfwWindowBackend::isGamepadAPressed() const {
+    if (!isFocused()) {
+        return false;
+    }
+    for (int joystick = GLFW_JOYSTICK_1; joystick <= GLFW_JOYSTICK_LAST; ++joystick) {
+        GLFWgamepadstate state{};
+        if (glfwGetGamepadState(joystick, &state) && state.buttons[GLFW_GAMEPAD_BUTTON_A] == GLFW_PRESS) {
+            return true;
+        }
+    }
+    return false;
+}
+
+GamepadState GlfwWindowBackend::gamepadState() const {
+    GamepadState out{};
+    if (window_ == nullptr || !isFocused()) {
+        return out;
+    }
+    for (int joystick = GLFW_JOYSTICK_1; joystick <= GLFW_JOYSTICK_LAST; ++joystick) {
+        GLFWgamepadstate state{};
+        if (!glfwGetGamepadState(joystick, &state)) {
+            continue;
+        }
+        out.connected = true;
+        out.buttonSouth = state.buttons[GLFW_GAMEPAD_BUTTON_A] == GLFW_PRESS;
+        out.leftBumper = state.buttons[GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] == GLFW_PRESS;
+        out.rightBumper = state.buttons[GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] == GLFW_PRESS;
+        out.leftStickX = state.axes[GLFW_GAMEPAD_AXIS_LEFT_X];
+        out.leftStickY = state.axes[GLFW_GAMEPAD_AXIS_LEFT_Y];
+        break;
+    }
+    return out;
+}
+
 void GlfwWindowBackend::refreshWindowState() {
     if (window_ == nullptr) {
         return;
@@ -338,6 +381,7 @@ void GlfwWindowBackend::beginInputFrame() {
 }
 
 void GlfwWindowBackend::clearFrameEdges() {
+    keyPresses_.clear();
     pointer_.scrollX = 0.0;
     pointer_.scrollY = 0.0;
 }
@@ -592,6 +636,7 @@ void GlfwWindowBackend::windowFocusCallback(GLFWwindow* window, int focused) {
     }
     self->refreshWindowState();
     if (!self->focused_) {
+        self->keyPresses_.clear();
         self->pointer_.cursorValid = false;
         self->pointer_.leftDown = false;
         self->pointer_.rightDown = false;
@@ -628,14 +673,14 @@ void GlfwWindowBackend::keyCallback(GLFWwindow* window, int key, int scancode, i
         return;
     }
 
-    if (action == GLFW_PRESS && key == GLFW_KEY_BACKSPACE) {
-        self->backspacePressed_ = true;
-    }
-
-    if (!self->captureKeys_) {
+    if (action != GLFW_PRESS || key == GLFW_KEY_UNKNOWN) {
         return;
     }
-    if (action == GLFW_PRESS && key != GLFW_KEY_UNKNOWN) {
+    self->keyPresses_.push_back(key);
+    if (key == GLFW_KEY_BACKSPACE) {
+        self->backspacePressed_ = true;
+    }
+    if (self->captureKeys_) {
         self->capturedKey_ = key;
     }
 }
@@ -772,7 +817,7 @@ public:
     explicit GlfwPlatform(PlatformInit init)
         : init_(std::move(init)),
           log_(init_.appName),
-          paths_(AppIdentity{init_.appName, init_.organization, {}}) {}
+          paths_(AppIdentity{init_.appName, init_.organization, {}, init_.dataPackage, init_.assetNamespace}) {}
 
     ~GlfwPlatform() override {
         if (gGlfwInitialized) {
@@ -847,7 +892,7 @@ public:
 
     std::unique_ptr<IPathProvider> createPathProvider() override {
         return std::make_unique<StdPathProvider>(
-            AppIdentity{init_.appName, init_.organization, {}});
+            AppIdentity{init_.appName, init_.organization, {}, init_.dataPackage, init_.assetNamespace});
     }
 
     std::unique_ptr<IDisplayEnumerator> createDisplayEnumerator() override {

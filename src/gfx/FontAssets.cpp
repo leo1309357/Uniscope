@@ -13,6 +13,11 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <string_view>
+
+#ifndef UNISCOPE2D_ASSET_NAMESPACE
+#define UNISCOPE2D_ASSET_NAMESPACE "eraphanis"
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -128,9 +133,9 @@ FontFamily FontAssets::primaryUiFamily() {
 
 const std::vector<FontVariant>& FontAssets::defaultVariants() {
     static const std::vector<FontVariant> kVariants = {
-        {"Noto Sans", "assets/eraphanis/fonts/Default/NotoSans-Regular.ttf"},
+        {"Noto Sans", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/Default/NotoSans-Regular.ttf"},
 #if defined(_WIN32)
-        {"Segoe UI", "assets/eraphanis/fonts/Default/segoeui.ttf"},
+        {"Segoe UI", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/Default/segoeui.ttf"},
 #endif
     };
     return kVariants;
@@ -138,21 +143,21 @@ const std::vector<FontVariant>& FontAssets::defaultVariants() {
 
 const std::vector<FontVariant>& FontAssets::sourceHanSansVariants() {
     static const std::vector<FontVariant> kVariants = {
-        {"SC", "assets/eraphanis/fonts/SourceHanSans/SourceHanSansSC-VF.ttf"},
-        {"CN-Subset", "assets/eraphanis/fonts/SourceHanSans/Subset/SourceHanSansCN-VF.ttf"},
-        {"Sans", "assets/eraphanis/fonts/SourceHanSans/SourceHanSans-VF.ttf"},
-        {"TC", "assets/eraphanis/fonts/SourceHanSans/SourceHanSansTC-VF.ttf"},
-        {"HC", "assets/eraphanis/fonts/SourceHanSans/SourceHanSansHC-VF.ttf"},
-        {"K", "assets/eraphanis/fonts/SourceHanSans/SourceHanSansK-VF.ttf"},
-        {"TW-Subset", "assets/eraphanis/fonts/SourceHanSans/Subset/SourceHanSansTW-VF.ttf"},
-        {"HK-Subset", "assets/eraphanis/fonts/SourceHanSans/Subset/SourceHanSansHK-VF.ttf"},
-        {"JP-Subset", "assets/eraphanis/fonts/SourceHanSans/Subset/SourceHanSansJP-VF.ttf"},
-        {"KR-Subset", "assets/eraphanis/fonts/SourceHanSans/Subset/SourceHanSansKR-VF.ttf"},
-        {"HW-SC", "assets/eraphanis/fonts/SourceHanSans/HW/SourceHanSansHWSC-VF.ttf"},
-        {"HW-TC", "assets/eraphanis/fonts/SourceHanSans/HW/SourceHanSansHWTC-VF.ttf"},
-        {"HW-HC", "assets/eraphanis/fonts/SourceHanSans/HW/SourceHanSansHWHC-VF.ttf"},
-        {"HW-K", "assets/eraphanis/fonts/SourceHanSans/HW/SourceHanSansHWK-VF.ttf"},
-        {"HW", "assets/eraphanis/fonts/SourceHanSans/HW/SourceHanSansHW-VF.ttf"},
+        {"SC", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/SourceHanSansSC-VF.ttf"},
+        {"CN-Subset", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/Subset/SourceHanSansCN-VF.ttf"},
+        {"Sans", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/SourceHanSans-VF.ttf"},
+        {"TC", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/SourceHanSansTC-VF.ttf"},
+        {"HC", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/SourceHanSansHC-VF.ttf"},
+        {"K", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/SourceHanSansK-VF.ttf"},
+        {"TW-Subset", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/Subset/SourceHanSansTW-VF.ttf"},
+        {"HK-Subset", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/Subset/SourceHanSansHK-VF.ttf"},
+        {"JP-Subset", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/Subset/SourceHanSansJP-VF.ttf"},
+        {"KR-Subset", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/Subset/SourceHanSansKR-VF.ttf"},
+        {"HW-SC", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/HW/SourceHanSansHWSC-VF.ttf"},
+        {"HW-TC", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/HW/SourceHanSansHWTC-VF.ttf"},
+        {"HW-HC", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/HW/SourceHanSansHWHC-VF.ttf"},
+        {"HW-K", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/HW/SourceHanSansHWK-VF.ttf"},
+        {"HW", "assets/" UNISCOPE2D_ASSET_NAMESPACE "/fonts/SourceHanSans/HW/SourceHanSansHW-VF.ttf"},
     };
     return kVariants;
 }
@@ -186,7 +191,11 @@ std::vector<std::string> FontAssets::treeCandidates(const std::string& relativeP
         return paths;
     }
 
-    const std::filesystem::path relative = std::filesystem::u8path(relativePath);
+    constexpr std::string_view resourcePrefix = "resources/assets/@asset_namespace@/";
+    const std::string assetRelativePath = relativePath.compare(0, resourcePrefix.size(), resourcePrefix) == 0
+        ? "resources/assets/" UNISCOPE2D_ASSET_NAMESPACE "/" + relativePath.substr(resourcePrefix.size())
+        : relativePath;
+    const std::filesystem::path relative = std::filesystem::u8path(assetRelativePath);
     for (const std::filesystem::path& root : searchRoots()) {
         appendIfExists(paths, root / relative);
     }
@@ -194,7 +203,7 @@ std::vector<std::string> FontAssets::treeCandidates(const std::string& relativeP
 #if defined(__ANDROID__)
     // A path under an APK asset anchor ("fonts/...", "resources/...") is read
     // through AAssetManager, so offer the asset spelling when it exists.
-    const std::string assetPath = ToAndroidAssetPath(relativePath);
+    const std::string assetPath = ToAndroidAssetPath(assetRelativePath);
     if (!assetPath.empty() && AndroidAssetExists(assetPath)
         && std::find(paths.begin(), paths.end(), assetPath) == paths.end()) {
         paths.push_back(assetPath);

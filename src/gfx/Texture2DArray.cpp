@@ -23,14 +23,15 @@ bool layerUsable(const std::vector<unsigned char>& pixels, int width, int height
 } // namespace
 
 Texture2DArray::~Texture2DArray() {
-    if (textureId_ != 0) {
+    if (textureId_ != 0 && resourceContext_.canDelete()) {
         glDeleteTextures(1, &textureId_);
         textureId_ = 0;
     }
 }
 
 Texture2DArray::Texture2DArray(Texture2DArray&& other) noexcept
-    : textureId_(other.textureId_),
+    : resourceContext_(other.resourceContext_),
+      textureId_(other.textureId_),
       width_(other.width_),
       height_(other.height_),
       layers_(other.layers_) {
@@ -42,10 +43,11 @@ Texture2DArray::Texture2DArray(Texture2DArray&& other) noexcept
 
 Texture2DArray& Texture2DArray::operator=(Texture2DArray&& other) noexcept {
     if (this != &other) {
-        if (textureId_ != 0) {
+        if (textureId_ != 0 && resourceContext_.canDelete()) {
             glDeleteTextures(1, &textureId_);
         }
 
+        resourceContext_ = other.resourceContext_;
         textureId_ = other.textureId_;
         width_ = other.width_;
         height_ = other.height_;
@@ -59,7 +61,7 @@ Texture2DArray& Texture2DArray::operator=(Texture2DArray&& other) noexcept {
 }
 
 void Texture2DArray::applyFilter(uniscope::d2::TextureQuality quality) const {
-    applyTextureFilter(textureId_, quality, true, GL_TEXTURE_2D_ARRAY);
+    applyTextureFilter(id(), quality, true, GL_TEXTURE_2D_ARRAY);
 }
 
 Texture2DArray Texture2DArray::loadTilingFromLayers(

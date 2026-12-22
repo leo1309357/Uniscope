@@ -7,6 +7,7 @@
 
 #if defined(__ANDROID__)
 
+#include "uniscope/d2/GlResourceContext.h"
 #include "uniscope/pal/Assets.h"
 #include "uniscope/pal/Clock.h"
 #include "uniscope/pal/Display.h"
@@ -19,6 +20,7 @@
 #include "../common/StdPathProvider.h"
 
 #include "../../gfx/AndroidAssetReader.h"
+#include "../../gfx/GlCompat.h"
 
 #include <android/asset_manager.h>
 #include <android/configuration.h>
@@ -74,6 +76,7 @@ int toPalKey(int32_t akey) {
     }
     switch (akey) {
     case AKEYCODE_SPACE: return key::Space;
+    case AKEYCODE_TAB: return key::Tab;
     case AKEYCODE_MINUS: return '-';
     case AKEYCODE_PERIOD: return key::Period;
     case AKEYCODE_COMMA: return key::Comma;
@@ -263,13 +266,13 @@ public:
                 densityDpi_ = static_cast<float>(density);
             }
         }
-        hasWindow_ = app_ != nullptr && app_->window != nullptr;
+        const bool existingWindow = app_ != nullptr && app_->window != nullptr;
         // Interactive fullscreen: keep the panel awake for a session that is
         // actually being played, and keep the status bar out of the touch
         // area. The activity theme already requests fullscreen; the flag is
         // the runtime half of it (and the keep-awake is new - without it the
         // display dims mid-scene, since no player input reaches the OS).
-        if (hasWindow_ && app_->activity != nullptr) {
+        if (existingWindow && app_->activity != nullptr) {
             ANativeActivity_setWindowFlags(
                 app_->activity,
                 AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN,
@@ -281,7 +284,7 @@ public:
         // ever calls makeContextCurrent(), so on Android those calls used to
         // run with no current context and fail silently - leaving a renderer
         // with no shaders that only presented a black surface.
-        if (hasWindow_) {
+        if (existingWindow) {
             ensureEgl();
         }
     }
@@ -362,6 +365,7 @@ public:
     }
 
     void clearFrameEdges() override {
+        keyPresses_.clear();
         pointer_.scrollX = 0.0;
         pointer_.scrollY = 0.0;
         for (ContactSlot& slot : contacts_) {
@@ -375,12 +379,17 @@ public:
         refreshPrimaryPointer();
     }
 
+    const std::vector<int>& keyPresses() const override { return keyPresses_; }
+
     bool isKeyPressed(int keyCode) const override {
         if (keyCode < 0 || keyCode >= static_cast<int>(keys_.size())) {
             return false;
         }
         return keys_[static_cast<std::size_t>(keyCode)];
     }
+
+    bool isGamepadAPressed() const override { return gamepadADown_; }
+    void onGamepadA(bool down) { gamepadADown_ = down; }
 
     const PointerState& pointer() const override { return pointer_; }
 
@@ -524,15 +533,15 @@ public:
 
     void makeContextCurrent() override {
         ensureEgl();
-        if (display_ != EGL_NO_DISPLAY && surface_ != EGL_NO_SURFACE
-            && context_ != EGL_NO_CONTEXT) {
-            eglMakeCurrent(display_, surface_, surface_, context_);
-        }
     }
 
     void swapBuffers() override {
-        if (display_ != EGL_NO_DISPLAY && surface_ != EGL_NO_SURFACE) {
-            eglSwapBuffers(display_, surface_);
+        if (!hasWindow_) {
+            return;
+        }
+        if (eglSwapBuffers(display_, surface_) != EGL_TRUE) {
+            handleEglError("eglSwapBuffers", eglGetError());
+            return;
         }
         // Surface silent GL failures once per ~second: a bad draw call
         // otherwise leaves no trace on Android (stderr is a black hole).
@@ -557,10 +566,7 @@ public:
     GfxCapabilities queryGfxCapabilities() override {
         GfxCapabilities caps;
         caps.api = GfxApi::OpenGLES30;
-        if (context_ == EGL_NO_CONTEXT) {
-            return caps;
-        }
-        if (eglMakeCurrent(display_, surface_, surface_, context_) != EGL_TRUE) {
+        if (!ensureEgl()) {
             return caps;
         }
 
@@ -600,7 +606,6 @@ public:
 
     // ---- android_app callbacks (same thread) ----
     void onWindowCreated() {
-        hasWindow_ = true;
         // A recreated surface (resume, rotation) loses the window flags too.
         if (app_ != nullptr && app_->activity != nullptr) {
             ANativeActivity_setWindowFlags(
@@ -608,8 +613,9 @@ public:
                 AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN,
                 0);
         }
-        ensureEgl();
-        lifecycleEvents_.push_back({LifecycleState::Active, true});
+        if (ensureEgl()) {
+            lifecycleEvents_.push_back({LifecycleState::Active, true});
+        }
     }
 
     void onWindowDestroyed() {
@@ -623,21 +629,25 @@ public:
     }
 
     void onLostFocus() {
+        keyPresses_.clear();
         focused_ = false;
         pointer_.cursorValid = false;
         pointer_.leftDown = false;
         pointer_.rightDown = false;
         pointer_.middleDown = false;
         keys_.fill(false);
+        gamepadADown_ = false;
         clearContacts();
         lifecycleEvents_.push_back({LifecycleState::Paused, false});
     }
 
     void onPaused() {
+        keyPresses_.clear();
         paused_ = true;
         pointer_.cursorValid = false;
         pointer_.leftDown = false;
         keys_.fill(false);
+        gamepadADown_ = false;
         clearContacts();
         lifecycleEvents_.push_back({LifecycleState::Paused, false});
     }
@@ -708,6 +718,9 @@ public:
 
     void onKey(int rwKey, bool down) {
         if (rwKey >= 0 && rwKey < static_cast<int>(keys_.size())) {
+            if (down && !isKeyPressed(rwKey)) {
+                keyPresses_.push_back(rwKey);
+            }
             keys_[static_cast<std::size_t>(rwKey)] = down;
         }
         if (captureKeys_ && down && rwKey >= 0) {
@@ -754,6 +767,9 @@ private:
     bool ensureEgl() {
         if (app_ == nullptr || app_->window == nullptr) {
             return false;
+        }
+        if (hasWindow_ && eglGetCurrentContext() == context_) {
+            return true;
         }
         if (display_ == EGL_NO_DISPLAY) {
             display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -805,14 +821,19 @@ private:
             if (context_ == EGL_NO_CONTEXT) {
                 return false;
             }
+            ++d2::glContextGeneration;
+            d2::GlInvalidateExtensionCache();
         }
         if (surface_ == EGL_NO_SURFACE) {
             surface_ = eglCreateWindowSurface(display_, config_, app_->window, nullptr);
             if (surface_ == EGL_NO_SURFACE) {
+                handleEglError("eglCreateWindowSurface", eglGetError());
                 return false;
             }
         }
         if (eglMakeCurrent(display_, surface_, surface_, context_) != EGL_TRUE) {
+            handleEglError("eglMakeCurrent", eglGetError());
+            hasWindow_ = false;
             return false;
         }
         eglSwapInterval(display_, 1);
@@ -826,6 +847,7 @@ private:
             height_ = height;
         }
         hasWindow_ = true;
+        glViewport(0, 0, width_, height_);
         __android_log_print(
             ANDROID_LOG_INFO,
             kLogTag,
@@ -834,6 +856,25 @@ private:
             reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
             reinterpret_cast<const char*>(glGetString(GL_VERSION)));
         return true;
+    }
+
+    void handleEglError(const char* operation, EGLint error) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "%s failed: EGL 0x%04x", operation, error);
+        switch (error) {
+        case EGL_CONTEXT_LOST:
+        case EGL_BAD_CONTEXT:
+        case EGL_BAD_DISPLAY:
+        case EGL_NOT_INITIALIZED:
+            destroyEgl();
+            break;
+        case EGL_BAD_SURFACE:
+        case EGL_BAD_CURRENT_SURFACE:
+        case EGL_BAD_NATIVE_WINDOW:
+            destroyEglSurface();
+            break;
+        default:
+            break;
+        }
     }
 
     void destroyEglSurface() {
@@ -848,6 +889,9 @@ private:
     }
 
     void destroyEgl() {
+        if (context_ != EGL_NO_CONTEXT) {
+            ++d2::glContextGeneration;
+        }
         destroyEglSurface();
         if (display_ != EGL_NO_DISPLAY && context_ != EGL_NO_CONTEXT) {
             eglDestroyContext(display_, context_);
@@ -865,13 +909,13 @@ private:
             return;
         }
         if (app_->window == nullptr) {
-            if (hasWindow_) {
+            if (surface_ != EGL_NO_SURFACE) {
                 destroyEglSurface();
             }
             return;
         }
-        if (!hasWindow_) {
-            ensureEgl();
+        if (!hasWindow_ && !ensureEgl()) {
+            return;
         }
 
         // Rotation and multi-window changes resize the surface without a new
@@ -895,6 +939,7 @@ private:
         if (newWidth > 0 && newHeight > 0 && (newWidth != width_ || newHeight != height_)) {
             width_ = newWidth;
             height_ = newHeight;
+            glViewport(0, 0, width_, height_);
         }
     }
 
@@ -970,10 +1015,12 @@ private:
     bool captureKeys_ = false;
     int capturedKey_ = key::Unknown;
     std::string typedText_;
+    std::vector<int> keyPresses_;
     bool backspacePressed_ = false;
     bool shiftHeld_ = false;
     PointerState pointer_{};
     std::array<bool, kKeyStateCount> keys_{};
+    bool gamepadADown_ = false;
     std::array<ContactSlot, kMaxTouchContacts> contacts_{};
     mutable std::array<TouchContact, kMaxTouchContacts> contactsView_{};
     int framesSinceErrorCheck_ = 0;
@@ -1137,7 +1184,7 @@ public:
     explicit AndroidPlatform(PlatformInit init)
         : init_(std::move(init)),
           log_(init_.appName),
-          identity_{init_.appName, init_.organization, {}} {
+          identity_{init_.appName, init_.organization, {}, init_.dataPackage, init_.assetNamespace} {
         app_ = static_cast<android_app*>(init_.nativeApp);
     }
 
@@ -1330,6 +1377,10 @@ private:
         if (type == AINPUT_EVENT_TYPE_KEY) {
             const int32_t keyCode = AKeyEvent_getKeyCode(event);
             const int32_t action = AKeyEvent_getAction(event);
+            if (keyCode == AKEYCODE_BUTTON_A) {
+                window_->onGamepadA(action == AKEY_EVENT_ACTION_DOWN);
+                return 1;
+            }
             const int rwKey = toPalKey(keyCode);
             if (rwKey == key::Unknown) {
                 return 0;
