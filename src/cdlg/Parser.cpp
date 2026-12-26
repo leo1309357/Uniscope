@@ -187,7 +187,7 @@ bool splitChoice(const std::string& text, std::string& label, std::string& targe
 }
 
 // A text-typed value may name the row its translation lives on with a leading
-// '@key' (`line @deanna.wake.one 早安。`). This splits the key off and hands back
+// '@key' (`line @alice.wake.one 早安。`). This splits the key off and hands back
 // the authored text. A value with no '@' is left whole.
 //
 // Returns false when the sigil is there but what follows it is not a key the

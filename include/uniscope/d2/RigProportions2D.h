@@ -114,6 +114,49 @@ struct RigProportions2D {
     float torsoLowerTaperNear = 0.94f;  // lower torso hem
 };
 
+// Field-by-field equality. Used by callers that want to skip a rebuild when a
+// set of parameters resolves to the body the rig already has; comparing the
+// fields explicitly avoids the padding bytes a memcmp would trip over.
+inline bool sameRigProportions2D(const RigProportions2D& a, const RigProportions2D& b) {
+    return a.pelvis == b.pelvis
+        && a.spineLow == b.spineLow
+        && a.spineMid == b.spineMid
+        && a.chest == b.chest
+        && a.neck == b.neck
+        && a.head == b.head
+        && a.clavicle == b.clavicle
+        && a.upperArm == b.upperArm
+        && a.forearm == b.forearm
+        && a.hand == b.hand
+        && a.thigh == b.thigh
+        && a.shin == b.shin
+        && a.foot == b.foot
+        && a.thighWidth == b.thighWidth
+        && a.shinWidth == b.shinWidth
+        && a.footWidth == b.footWidth
+        && a.upperArmWidth == b.upperArmWidth
+        && a.forearmWidth == b.forearmWidth
+        && a.handScale == b.handScale
+        && a.shoulderScale == b.shoulderScale
+        && a.headScale == b.headScale
+        && a.hairScale == b.hairScale
+        && a.eyeScale == b.eyeScale
+        && a.pelvisThickness == b.pelvisThickness
+        && a.torsoLowerThickness == b.torsoLowerThickness
+        && a.torsoUpperThickness == b.torsoUpperThickness
+        && a.coatThickness == b.coatThickness
+        && a.beltThickness == b.beltThickness
+        && a.limbOverlap == b.limbOverlap
+        && a.thighTaperFar == b.thighTaperFar
+        && a.shinTaperNear == b.shinTaperNear
+        && a.shinTaperFar == b.shinTaperFar
+        && a.upperArmTaperFar == b.upperArmTaperFar
+        && a.forearmTaperNear == b.forearmTaperNear
+        && a.forearmTaperFar == b.forearmTaperFar
+        && a.pelvisTaperNear == b.pelvisTaperNear
+        && a.torsoLowerTaperNear == b.torsoLowerTaperNear;
+}
+
 // Clamps every field into its sane range in place (non-finite becomes the
 // default). Returns true when nothing had to move.
 bool validateRigProportions2D(RigProportions2D& proportions);

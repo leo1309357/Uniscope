@@ -41,7 +41,4 @@ inline void playCxUiHoverTick(CxContext& context, int& lastHoveredIndex, int hov
 } // namespace uniscope::complexui
 
 
-// Compatibility: the framework used to live in the game's namespace.
-namespace Eraphanis { namespace complexui = ::uniscope::complexui; }
-
 #endif

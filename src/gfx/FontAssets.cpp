@@ -16,7 +16,7 @@
 #include <string_view>
 
 #ifndef UNISCOPE2D_ASSET_NAMESPACE
-#define UNISCOPE2D_ASSET_NAMESPACE "eraphanis"
+#define UNISCOPE2D_ASSET_NAMESPACE "uniscope"
 #endif
 
 #ifdef _WIN32

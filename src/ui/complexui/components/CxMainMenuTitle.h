@@ -28,15 +28,12 @@ public:
     bool hitTest(d2::Vec2 point) const override;
 
 private:
-    std::string text_ = "ERAPHANIS";
+    std::string text_;
     float scale_ = 1.0f;
     float centerY_ = 0.48f;
 };
 
 } // namespace uniscope::complexui
 
-
-// Compatibility: the framework used to live in the game's namespace.
-namespace Eraphanis { namespace complexui = ::uniscope::complexui; }
 
 #endif

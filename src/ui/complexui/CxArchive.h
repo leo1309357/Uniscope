@@ -35,7 +35,7 @@ struct CxSaveSummary {
     std::string secondaryLine;
     std::string detailLine;
     // A per-save boolean flag the edit menu exposes as a toggle row. What it
-    // means is the host's choice (Eraphanis: the per-echo developer console).
+    // means is the host's choice (for example, a developer console).
     bool flagEnabled = false;
     // The save file's last-write stamp, in the host clock's ticks. Only
     // compared for change detection; never displayed or interpreted.
@@ -81,8 +81,5 @@ public:
 };
 
 } // namespace uniscope::complexui
-
-// Compatibility: the framework used to live in the game's namespace.
-namespace Eraphanis { namespace complexui = ::uniscope::complexui; }
 
 #endif

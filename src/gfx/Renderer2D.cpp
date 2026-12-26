@@ -1562,6 +1562,13 @@ void Renderer2D::drawWhiteOut(float framebufferAspect, float radius, float inten
     glBindVertexArray(0);
 }
 
+void Renderer2D::resetViewport(int width, int height) {
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    glViewport(0, 0, width, height);
+}
+
 void Renderer2D::beginFrame() {
     renderMetrics_ = {};
     spriteMaterialMasks_.clear();

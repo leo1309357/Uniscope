@@ -61,7 +61,7 @@ float cxFitSingleLineScale(const RichTextDocument& document, float preferredScal
     //
     // The rich-text single-line layout wraps what does not fit and the caller
     // keeps only the first line, so "the gear made the label too big" would
-    // show up as a truncated word - "ERAPH" instead of "ERAPHANIS". Capping
+    // show up as a truncated word - half of a long word. Capping
     // here means a bigger UI gear stops at the largest size that still fits,
     // and never loses a character.
     if (preferredScale <= 0.0f || maxWidth <= 0.0f) {

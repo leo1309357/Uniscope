@@ -143,15 +143,16 @@ bool RigAtlas2D::configure(const RigAtlasLayout2D& layout) {
     atlasPixels_.clear();
     // UVs are arithmetic over the grid and need no GL, so they are registered
     // before any context check: a headless caller must still resolve its skin.
-    frames_.assign(slots, UvRect{});
+    const int totalCells = layout_.cellCount();
+    frames_.assign(static_cast<std::size_t>(totalCells), UvRect{});
     // A half-texel inset protects level zero. Reserve room for the filter
     // footprint at lower mip levels, where a neighbouring sprite can bleed
     // into a transparent edge of a narrow, distant limb.
     const float inset = std::clamp(static_cast<float>(layout_.cellSize()) * 0.125f, 0.5f, 4.0f);
-    for (int index = 0; index < layout_.slotCount; ++index) {
-        frames_[static_cast<std::size_t>(index)] = cellUvInset(
-            index % layout_.grid,
-            index / layout_.grid,
+    for (int linear = 0; linear < totalCells; ++linear) {
+        frames_[static_cast<std::size_t>(linear)] = cellUvInset(
+            linear % layout_.grid,
+            linear / layout_.grid,
             layout_.grid,
             layout_.grid,
             layout_.atlasSize,
@@ -163,6 +164,10 @@ bool RigAtlas2D::configure(const RigAtlasLayout2D& layout) {
 void RigAtlas2D::setProceduralPainters(FullPainter full, CellPainter cell) {
     fullPainter_ = std::move(full);
     cellPainter_ = std::move(cell);
+}
+
+void RigAtlas2D::setCellFacingPainter(CellFacingPainter cell) {
+    cellFacingPainter_ = std::move(cell);
 }
 
 void RigAtlas2D::setUploadGate(Gate gate) {
@@ -182,14 +187,49 @@ void RigAtlas2D::skipFrame(int slot) {
         return;
     }
     skipFrame_[static_cast<std::size_t>(slot)] = 1;
-    frames_[static_cast<std::size_t>(slot)] = UvRect{};
+    const int facings = layout_.facingCells ? layout_.facingCount : 1;
+    for (int facing = 0; facing < facings; ++facing) {
+        frames_[static_cast<std::size_t>(cellLinearIndex(slot, facing))] = UvRect{};
+    }
+}
+
+int RigAtlas2D::cellLinearIndex(int slot, int facing) const {
+    if (!layout_.facingCells) {
+        return slot;
+    }
+    const int clampedFacing = (facing >= 0 && facing < layout_.facingCount) ? facing : 0;
+    return clampedFacing * layout_.slotCount + slot;
+}
+
+int RigAtlas2D::cellIdFromLinear(int linear) const {
+    return (layout_.grid - 1 - linear / layout_.grid) * layout_.grid + linear % layout_.grid;
+}
+
+int RigAtlas2D::linearFromCellId(int cellId) const {
+    return (layout_.grid - 1 - cellId / layout_.grid) * layout_.grid + cellId % layout_.grid;
 }
 
 const UvRect* RigAtlas2D::frame(int slot) const {
     if (!validSlot(layout_, slot)) {
         return nullptr;
     }
-    return &frames_[static_cast<std::size_t>(slot)];
+    const int facing = layout_.facingCells ? activeFacing_ : 0;
+    const int linear = cellLinearIndex(slot, facing);
+    if (linear < 0 || static_cast<std::size_t>(linear) >= frames_.size()) {
+        return nullptr;
+    }
+    return &frames_[static_cast<std::size_t>(linear)];
+}
+
+const UvRect* RigAtlas2D::frame(int slot, int facing) const {
+    if (!validSlot(layout_, slot) || facing < 0 || facing >= layout_.facingCount) {
+        return nullptr;
+    }
+    const int linear = cellLinearIndex(slot, facing);
+    if (linear < 0 || static_cast<std::size_t>(linear) >= frames_.size()) {
+        return nullptr;
+    }
+    return &frames_[static_cast<std::size_t>(linear)];
 }
 
 int RigAtlas2D::slotOriginX(int slot) const {
@@ -259,26 +299,93 @@ void RigAtlas2D::repaintProcedural() {
     }
 }
 
+void RigAtlas2D::copyMasterCell(int dstLinear, int srcLinear) {
+    if (dstLinear == srcLinear || atlasPixels_.empty()) {
+        return;
+    }
+    const int cell = layout_.cellSize();
+    const int srcX = slotOriginX(srcLinear);
+    const int srcY = slotOriginY(srcLinear);
+    const int dstX = slotOriginX(dstLinear);
+    const int dstY = slotOriginY(dstLinear);
+    for (int row = 0; row < cell; ++row) {
+        const unsigned char* src = atlasPixels_.data()
+            + (static_cast<std::size_t>(srcY + row) * layout_.atlasSize + srcX) * 4;
+        unsigned char* dst = atlasPixels_.data()
+            + (static_cast<std::size_t>(dstY + row) * layout_.atlasSize + dstX) * 4;
+        std::copy_n(src, static_cast<std::size_t>(cell) * 4, dst);
+    }
+}
+
 void RigAtlas2D::repaintSlots(const int* slots, std::size_t count) {
     if (slots == nullptr || count == 0 || !uploadAllowed() || atlasPixels_.empty()) {
         return;
     }
-    if (cellPainter_) {
-        for (std::size_t i = 0; i < count; ++i) {
-            if (validSlot(layout_, slots[i])) {
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!validSlot(layout_, slots[i])) {
+            continue;
+        }
+        if (layout_.facingCells) {
+            if (cellFacingPainter_) {
+                for (int facing = 0; facing < layout_.facingCount; ++facing) {
+                    cellFacingPainter_(atlasPixels_, slots[i], facing);
+                }
+            } else if (cellPainter_) {
                 cellPainter_(atlasPixels_, slots[i]);
+                for (int facing = 1; facing < layout_.facingCount; ++facing) {
+                    copyMasterCell(cellLinearIndex(slots[i], facing), cellLinearIndex(slots[i], 0));
+                }
             }
+        } else if (cellPainter_) {
+            cellPainter_(atlasPixels_, slots[i]);
         }
     }
-    if (!texture_.valid() || !uploadSlots(slots, count)) {
+    std::vector<int> linearCells;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (validSlot(layout_, slots[i])) {
+            appendCellsForSlot(slots[i], linearCells);
+        }
+    }
+    if (linearCells.empty()) {
+        return;
+    }
+    if (!texture_.valid() || !uploadLinearCells(linearCells)) {
         rebuildAndUpload();
     }
 }
 
-void RigAtlas2D::composeSlot(int slot, unsigned char* target, int stride) const {
+void RigAtlas2D::composeCell(int linear, unsigned char* target, int stride) const {
+    const int cell = layout_.cellSize();
+    if (layout_.facingCells) {
+        const int facing = linear / layout_.slotCount;
+        const int slot = linear % layout_.slotCount;
+        if (!validSlot(layout_, slot) || facing < 0 || facing >= layout_.facingCount) {
+            return;
+        }
+        const int variant = effectiveVariantIndex(slot, facing);
+        if (variant >= 0) {
+            writeScaledCell(target, stride, cell, variantPixels_[variant], variantWidths_[variant], variantHeights_[variant]);
+        } else if (external_[static_cast<std::size_t>(slot)]) {
+            writeScaledCell(target, stride, cell, externalPixels_[static_cast<std::size_t>(slot)],
+                externalWidths_[static_cast<std::size_t>(slot)],
+                externalHeights_[static_cast<std::size_t>(slot)]);
+        } else {
+            const auto* source = atlasPixels_.data()
+                + (static_cast<std::size_t>(slotOriginY(linear)) * layout_.atlasSize
+                   + slotOriginX(linear)) * 4;
+            for (int row = 0; row < cell; ++row) {
+                std::copy_n(source + static_cast<std::size_t>(row) * layout_.atlasSize * 4,
+                    static_cast<std::size_t>(cell) * 4, target + static_cast<std::size_t>(row) * stride * 4);
+            }
+        }
+        return;
+    }
+    const int slot = linear;
+    if (!validSlot(layout_, slot)) {
+        return;
+    }
     const auto index = static_cast<std::size_t>(slot);
     const int variant = effectiveVariantIndex(slot, activeFacing_);
-    const int cell = layout_.cellSize();
     if (variant >= 0) {
         writeScaledCell(target, stride, cell, variantPixels_[variant], variantWidths_[variant], variantHeights_[variant]);
     } else if (external_[index]) {
@@ -293,23 +400,56 @@ void RigAtlas2D::composeSlot(int slot, unsigned char* target, int stride) const 
     }
 }
 
+void RigAtlas2D::composeSlot(int slot, unsigned char* target, int stride) const {
+    composeCell(layout_.facingCells ? cellLinearIndex(slot, activeFacing_) : slot, target, stride);
+}
+
+void RigAtlas2D::appendCellsForSlot(int slot, std::vector<int>& out) const {
+    if (!validSlot(layout_, slot)) {
+        return;
+    }
+    if (layout_.facingCells) {
+        for (int facing = 0; facing < layout_.facingCount; ++facing) {
+            out.push_back(cellLinearIndex(slot, facing));
+        }
+    } else {
+        out.push_back(slot);
+    }
+}
+
+bool RigAtlas2D::uploadLinearCells(const std::vector<int>& linearCells) {
+    if (linearCells.empty()) {
+        return true;
+    }
+    const int grid = layout_.grid;
+    const int cellSize = layout_.cellSize();
+    const int totalCells = layout_.cellCount();
+    std::vector<int> cells;
+    cells.reserve(linearCells.size());
+    for (const int linear : linearCells) {
+        if (linear >= 0 && linear < totalCells) {
+            cells.push_back(cellIdFromLinear(linear));
+        }
+    }
+    if (cells.empty()) {
+        return true;
+    }
+    return texture_.updateAtlasCells(grid, cells, cellMipPixels_, [this, grid, cellSize](int cell, unsigned char* target) {
+        const int linear = linearFromCellId(cell);
+        composeCell(linear, target, cellSize);
+    });
+}
+
 bool RigAtlas2D::uploadSlots(const int* slots, std::size_t count) {
     if (count == 0) {
         return true;
     }
-    const int cellSize = layout_.cellSize();
-    const int grid = layout_.grid;
-    std::vector<int> cells;
-    cells.reserve(count);
+    std::vector<int> linearCells;
+    linearCells.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        if (validSlot(layout_, slots[i])) {
-            cells.push_back(slotOriginY(slots[i]) / cellSize * grid + slots[i] % grid);
-        }
+        appendCellsForSlot(slots[i], linearCells);
     }
-    return texture_.updateAtlasCells(grid, cells, cellMipPixels_, [this, grid, cellSize](int cell, unsigned char* target) {
-        const int slot = (grid - 1 - cell / grid) * grid + cell % grid;
-        composeSlot(slot, target, cellSize);
-    });
+    return uploadLinearCells(linearCells);
 }
 
 bool RigAtlas2D::setSlotImage(int slot, const std::string& path) {
@@ -333,7 +473,7 @@ bool RigAtlas2D::setSlotImage(int slot, const std::string& path) {
     externalPixels_[index] = std::move(replacement.pixels);
     externalWidths_[index] = replacement.width;
     externalHeights_[index] = replacement.height;
-    if (!rebuildAndUpload()) {
+    if (!commitSlots({slot})) {
         external_[index] = previousFlag;
         externalPixels_[index] = std::move(previousPixels);
         externalWidths_[index] = previousWidth;
@@ -360,7 +500,7 @@ bool RigAtlas2D::bindSlotVariant(int slot, int facing, const std::string& path) 
     variantPixels_[index] = std::move(replacement.pixels);
     variantWidths_[index] = replacement.width;
     variantHeights_[index] = replacement.height;
-    if (!rebuildAndUpload()) {
+    if (!commitSlots({slot})) {
         hasVariant_[index] = previousFlag;
         variantPixels_[index] = std::move(previousPixels);
         variantWidths_[index] = previousWidth;
@@ -368,6 +508,134 @@ bool RigAtlas2D::bindSlotVariant(int slot, int facing, const std::string& path) 
         return false;
     }
     return true;
+}
+
+int RigAtlas2D::bindImages(const std::vector<RigAtlasBinding2D>& requests) {
+    if (!texture_.valid() || !uploadAllowed()) {
+        return 0;
+    }
+    int bound = 0;
+    std::vector<int> changedSlots;
+    changedSlots.reserve(requests.size());
+    for (const RigAtlasBinding2D& request : requests) {
+        const int slot = request.slot;
+        const bool isVariant = request.facing >= 0;
+        if (!validSlot(layout_, slot) || skipFrame_[static_cast<std::size_t>(slot)] != 0) {
+            continue;
+        }
+        if (isVariant && !variantAllowed(slot, request.facing)) {
+            continue;
+        }
+        Texture2D::RawRgbaImage decoded = Texture2D::loadRawRgbaWithSize(request.path);
+        if (decoded.pixels.empty() || decoded.width <= 0 || decoded.height <= 0) {
+            continue;
+        }
+        if (isVariant) {
+            const std::size_t index = static_cast<std::size_t>(variantIndex(slot, request.facing));
+            hasVariant_[index] = 1;
+            variantPixels_[index] = std::move(decoded.pixels);
+            variantWidths_[index] = decoded.width;
+            variantHeights_[index] = decoded.height;
+        } else {
+            const std::size_t index = static_cast<std::size_t>(slot);
+            external_[index] = 1;
+            externalPixels_[index] = std::move(decoded.pixels);
+            externalWidths_[index] = decoded.width;
+            externalHeights_[index] = decoded.height;
+        }
+        changedSlots.push_back(slot);
+        ++bound;
+    }
+    if (bound > 0) {
+        // One upload for the whole batch: every affected cell is composed and
+        // sent exactly once instead of re-creating the whole texture per image.
+        commitSlots(std::move(changedSlots));
+    }
+    return bound;
+}
+
+bool RigAtlas2D::seedProceduralPixels(std::vector<unsigned char> pixels) {
+    if (!layout_.valid()) {
+        return false;
+    }
+    const std::size_t expected =
+        static_cast<std::size_t>(layout_.atlasSize) * layout_.atlasSize * 4;
+    if (pixels.size() != expected) {
+        return false;
+    }
+    clearBindings();
+    cellMipPixels_.clear();
+    texture_ = {};
+    atlasPixels_ = std::move(pixels);
+    return true;
+}
+
+int RigAtlas2D::bindImageData(const std::vector<RigAtlasRawBinding2D>& requests) {
+    int bound = 0;
+    std::vector<int> changedSlots;
+    changedSlots.reserve(requests.size());
+    for (const RigAtlasRawBinding2D& request : requests) {
+        const int slot = request.slot;
+        const bool isVariant = request.facing >= 0;
+        if (!validSlot(layout_, slot) || skipFrame_[static_cast<std::size_t>(slot)] != 0) {
+            continue;
+        }
+        if (isVariant && !variantAllowed(slot, request.facing)) {
+            continue;
+        }
+        if (request.pixels == nullptr || request.width <= 0 || request.height <= 0) {
+            continue;
+        }
+        const std::size_t needed =
+            static_cast<std::size_t>(request.width) * request.height * 4;
+        if (request.bytes < needed) {
+            continue;
+        }
+        std::vector<unsigned char> pixels(request.pixels, request.pixels + needed);
+        if (isVariant) {
+            const std::size_t index = static_cast<std::size_t>(variantIndex(slot, request.facing));
+            hasVariant_[index] = 1;
+            variantPixels_[index] = std::move(pixels);
+            variantWidths_[index] = request.width;
+            variantHeights_[index] = request.height;
+        } else {
+            const std::size_t index = static_cast<std::size_t>(slot);
+            external_[index] = 1;
+            externalPixels_[index] = std::move(pixels);
+            externalWidths_[index] = request.width;
+            externalHeights_[index] = request.height;
+        }
+        changedSlots.push_back(slot);
+        ++bound;
+    }
+    if (bound > 0 && uploadAllowed()) {
+        commitSlots(std::move(changedSlots));
+    }
+    return bound;
+}
+
+bool RigAtlas2D::commitSlots(std::vector<int> slots) {
+    std::sort(slots.begin(), slots.end());
+    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    std::vector<int> linearCells;
+    linearCells.reserve(slots.size() * (layout_.facingCells ? static_cast<std::size_t>(layout_.facingCount) : 1u));
+    for (const int slot : slots) {
+        appendCellsForSlot(slot, linearCells);
+    }
+    if (linearCells.empty()) {
+        return true;
+    }
+    const std::size_t cellMipBytes =
+        static_cast<std::size_t>(layout_.grid) * layout_.grid * 4;
+    if (texture_.valid()
+        && (layout_.facingCells || uploadedFacing_ == activeFacing_)
+        && !atlasPixels_.empty()
+        && cellMipPixels_.size() == cellMipBytes) {
+        if (uploadLinearCells(linearCells)) {
+            return true;
+        }
+    }
+    return rebuildAndUpload();
 }
 
 bool RigAtlas2D::hasVariant(int slot, int facing) const {
@@ -383,7 +651,10 @@ void RigAtlas2D::setActiveFacing(int facing) {
         return;
     }
     activeFacing_ = facing;
-    if (texture_.valid()) {
+    // With per-facing cells every facing is already in the texture; switching
+    // only changes which frames are selected. Single-cell layouts composite
+    // the new facing's variants into the shared cells.
+    if (texture_.valid() && !layout_.facingCells) {
         restoreTexture();
     }
 }
@@ -395,7 +666,7 @@ bool RigAtlas2D::restoreTexture() {
     if (!texture_.valid()) {
         return rebuildAndUpload();
     }
-    if (activeFacing_ == uploadedFacing_) {
+    if (layout_.facingCells || activeFacing_ == uploadedFacing_) {
         return true;
     }
     std::vector<int> changed;
@@ -441,11 +712,16 @@ bool RigAtlas2D::rebuildAndUpload() {
     }
 
     std::vector<unsigned char> composited = atlasPixels_;
-    for (int slot = 0; slot < layout_.slotCount; ++slot) {
-        if (external_[static_cast<std::size_t>(slot)] || effectiveVariantIndex(slot, activeFacing_) >= 0) {
-            auto* target = composited.data()
-                + (static_cast<std::size_t>(slotOriginY(slot)) * layout_.atlasSize + slotOriginX(slot)) * 4;
-            composeSlot(slot, target, layout_.atlasSize);
+    const int facings = layout_.facingCells ? layout_.facingCount : 1;
+    for (int facingSlot = 0; facingSlot < facings; ++facingSlot) {
+        const int facing = layout_.facingCells ? facingSlot : activeFacing_;
+        for (int slot = 0; slot < layout_.slotCount; ++slot) {
+            if (external_[static_cast<std::size_t>(slot)] || effectiveVariantIndex(slot, facing) >= 0) {
+                const int linear = layout_.facingCells ? cellLinearIndex(slot, facingSlot) : slot;
+                auto* target = composited.data()
+                    + (static_cast<std::size_t>(slotOriginY(linear)) * layout_.atlasSize + slotOriginX(linear)) * 4;
+                composeCell(linear, target, layout_.atlasSize);
+            }
         }
     }
     std::vector<unsigned char> cellMipPixels;

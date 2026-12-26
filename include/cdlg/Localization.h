@@ -15,8 +15,8 @@
 // translation lives on is either named in the script or derived from where the
 // value was written:
 //
-//   speaker @chars.deanna 迪安娜
-//   line @deanna.wake.one 早安。
+//   speaker @chars.alice Alice
+//   line @alice.wake.one Good morning.
 //   choice @answers.plaza 去广场 -> plaza
 //
 //   line 没有命名的一行。        # row: cdlg.<dialogue>.<node>.line.<index>

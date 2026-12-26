@@ -44,7 +44,4 @@ void drawCxBgmPlayer(
 } // namespace uniscope::complexui
 
 
-// Compatibility: the framework used to live in the game's namespace.
-namespace Eraphanis { namespace complexui = ::uniscope::complexui; }
-
 #endif

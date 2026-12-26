@@ -8,7 +8,7 @@
 
 Uniscope-2D 把图形渲染层（gfx）、平台抽象层（PAL）、2D 设备层、骨骼动画、2D 物理、光照阴影、`.cdlg` 对话脚本运行时、`.pv` 演出时间线运行时与多语言本地化整合为引擎静态库 `uniscope-2d`，ComplexUI 控件框架作为独立静态库 `complexui` 随附（只链接引擎）。所需第三方库以源码形式 vendored 在 `3rdParty/` 下，开箱即可独立构建。
 
-- 版本：**0.1.0**（以 [CMakeLists.txt](CMakeLists.txt) 中 `project(VERSION ...)` 为准）
+- 版本：**0.1.1**（以 [CMakeLists.txt](CMakeLists.txt) 中 `project(VERSION ...)` 为准）
 - 语言标准：**C++17**（CMake ≥ 3.15）
 - 桌面后端：**GLFW 3.4 + OpenGL 3.3 Core Profile**（Windows / Linux / macOS）
 - 移动后端：**Android NDK + EGL / OpenGL ES 3.0**（`native_app_glue` 生命周期、APK 资源、logcat）
@@ -109,6 +109,7 @@ Uniscope/
 │   └── ffmpeg/               # FFmpeg 8.1 LGPL 动态库 + 头文件 + 许可证（见其 README.md）
 ├── include/                  # 公共头文件（安装时导出）
 │   ├── uniscope/
+│   │   ├── gfx/              # 公开图形/动画头：Renderer2D / Texture2D / Shader* / Rig2D / RigAtlas2D / GpuTimerQuery
 │   │   ├── pal/              # 平台抽象：Platform / Window / Input / Clock / Log / Assets / Paths / Display
 │   │   ├── d2/               # 2D 引擎公共 API
 │   │   │   ├── Device.h / DeviceConfig.h / Context2D.h
@@ -154,7 +155,7 @@ Uniscope/
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│  宿主应用 / Eraphanis 游戏                                     │
+│  宿主应用 / 游戏                                               │
 │  世界绘制、输入帧、音频后端、存档、设置、ComplexUI 屏幕          │
 │  （在自有类型上实现 CxInput / ICxSettings / ICxSaveRepository…）│
 ├──────────────────────────────────────────────────────────────┤
@@ -188,9 +189,9 @@ Uniscope/
 
 | 目标 | 别名 | 说明 |
 | --- | --- | --- |
-| `uniscope-2d`（静态库） | `Eraphanis::Uniscope2D`、`Eraphanis::CDLG`、`Eraphanis::PV` | 引擎本体：gfx、platform、pal、render、lighting、animation、anomaly、physics、cdlg/pv 运行时与 engine 门面；PUBLIC 链接 `uniscope-2d-physics`、`glad`，PRIVATE 链接 `stb_image`、`Threads::Threads`；Android 下 PUBLIC 链接 `EGL GLESv3 android log`，桌面链接 `glfw` |
+| `uniscope-2d`（静态库） | `Uniscope::Uniscope2D` | 引擎本体：gfx、platform、pal、render、lighting、animation、anomaly、physics、cdlg/pv 运行时与 engine 门面；PUBLIC 链接 `uniscope-2d-physics`、`glad`，PRIVATE 链接 `stb_image`、`Threads::Threads`；Android 下 PUBLIC 链接 `EGL GLESv3 android log`，桌面链接 `glfw` |
 | `uniscope-2d-physics`（静态库） | — | 2D 物理世界，可单独使用；被 `uniscope-2d` PUBLIC 链接 |
-| `complexui`（静态库） | `Eraphanis::ComplexUI` | 控件框架，PUBLIC 链接 `uniscope-2d`；PUBLIC 包含目录 `src/ui`（以 `complexui/...` 包含头文件）；**只依赖引擎与契约接口** |
+| `complexui`（静态库） | `Uniscope::ComplexUI` | 控件框架，PUBLIC 链接 `uniscope-2d`；PUBLIC 包含目录 `src/ui`（以 `complexui/...` 包含头文件）；**只依赖引擎与契约接口** |
 | `glad` / `stb_image` / `glfw` | — | 由 CMake 从 `3rdParty/` 源码构建（父工程已定义同名目标时直接复用） |
 | `cdlg-cli` / `pv-cli` | — | 脚本命令行工具（可关闭） |
 | `Uniscope2D-Physics` / `-Smoke` / `-Anomaly` / `-Scripts` | — | 自检可执行程序（可关闭） |
@@ -215,7 +216,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
-若引擎位于 Eraphanis 工程的 `libs/uniscope-2d` 子目录，等价写法为：
+若引擎作为宿主工程的子目录（如 `third_party/Uniscope`），等价写法为：
 
 ```sh
 cmake -S libs/uniscope-2d -B build/uniscope -DCMAKE_BUILD_TYPE=Release
@@ -231,18 +232,18 @@ CMake 按以下顺序解析第三方依赖（`CMakeLists.txt` 中 `if(NOT TARGET
    - `glad`：编译 `3rdParty/GLAD/src/glad.c`，包含 `3rdParty/GLAD/include`；
    - `stb_image`：优先直接编译 `stb/include/stb/stb_image.c`，否则在构建目录生成带 `STB_IMAGE_IMPLEMENTATION` 的包装源文件；
    - `glfw`（仅桌面、且无现成 `glfw` 目标时）：`add_subdirectory(3rdParty/glfw-3.4)`，关闭 docs / tests / examples / install；
-3. **仓库级 `../../3rdParty`**：引擎作为 `libs/uniscope-2d` 子目录时，回退到 Eraphanis 根目录的共享 `3rdParty/`；
+3. **仓库级 `../../3rdParty`**：引擎作为宿主工程的子目录时，回退到宿主根目录的共享 `3rdParty/`；
 4. **`find_package`**：以上均不可用时回退到 `find_package(glad CONFIG)`、`find_package(stb_image CONFIG)`、`find_package(glfw3 CONFIG)`。
 
-### 在 Eraphanis 树内集成
+### 作为宿主工程的硬性前置依赖集成
 
 ```cmake
 # 父工程 CMakeLists.txt
-add_subdirectory(libs/uniscope-2d)
+add_subdirectory(third_party/Uniscope)   # 宿主必须提供该目录，否则配置失败
 
 target_link_libraries(my_game PRIVATE uniscope-2d)
-# 仅需要对话 / 演出运行时也可使用别名：
-# target_link_libraries(my_game PRIVATE Eraphanis::CDLG Eraphanis::PV)
+# 也可以用命名空间别名：
+# target_link_libraries(my_game PRIVATE Uniscope::Uniscope2D Uniscope::ComplexUI)
 ```
 
 父工程既可以自行提供 `glad` / `glfw` / `stb_image` 目标，也可以让引擎使用自带的 `3rdParty/` 或树内 `../../3rdParty/`。
@@ -253,9 +254,9 @@ target_link_libraries(my_game PRIVATE uniscope-2d)
 | --- | --- | --- |
 | `CDLG_BUILD_TOOLS` | `ON` | 构建 `cdlg-cli` |
 | `PV_BUILD_TOOLS` | `ON` | 构建 `pv-cli` |
-| `UNISCOPE2D_BUILD_TESTS` | `ON` | 构建自检程序（全部 4 个通用程序 + 找到 FFmpeg 时的 `Uniscope2D-Video`） |
+| `UNISCOPE2D_BUILD_TESTS` | `ON` | 构建自检程序（全部 5 个通用程序（含 `Uniscope2D-Surface`）+ 找到 FFmpeg 时的 `Uniscope2D-Video`） |
 | `UNISCOPE2D_ENABLE_VIDEO` | `ON` | 启用 FFmpeg 视频模块；`OFF` 或缺少动态库时编译为无视频支持的桩 |
-| `UNISCOPE2D_ASSET_NAMESPACE` | 未设置 | 资源命名空间，用于展开字体清单中的 `@asset_namespace@` 占位符（编译期宏） |
+| `UNISCOPE2D_ASSET_NAMESPACE` | 未设置 | 资源命名空间，用于展开字体清单中的 `@asset_namespace@` 占位符（编译期宏）；未设置时默认为 `uniscope`；宿主工程在引入本库前设置自己的命名空间 |
 
 Android 构建时 CMake 自动选择 `src/pal/android/AndroidPlatform.cpp` 并链接 `EGL GLESv3 android log`，同时加入 NDK 的 `native_app_glue` 头目录；其他平台选择 `src/pal/glfw/GlfwPlatform.cpp` 并链接 `glfw`。
 
@@ -294,7 +295,7 @@ int main() {
 }
 ```
 
-`Context2D` 提供最薄的矩形绘制 API；完整的精灵 / 文本 / 材质 / 光照接口通过 `device.renderer()`（`uniscope::d2::Renderer2D`，内部头位于 `src/gfx/Renderer2D.h`）调用。
+`Context2D` 提供最薄的矩形绘制 API；完整的精灵 / 文本 / 材质 / 光照接口通过 `device.renderer()`（`uniscope::d2::Renderer2D`，公开头为 `uniscope/gfx/Renderer2D.h`）调用。
 
 ### 2. 引擎门面 + 脚本主循环
 
@@ -540,7 +541,7 @@ pv <id>
 | 音频抽象 | `uniscope/audio/AudioDevice.h` | 一次性音效 / 流式音乐声道 / 音乐传输与输出设备接口（后端由宿主实现） |
 | ComplexUI | `src/ui/complexui/ComplexUi.h`（以 `complexui/ComplexUi.h` 包含） | 声明式控件树、布局引擎、命中测试、效应器、主题、富文本、HUD 与 40+ 控件 |
 | ComplexUI 契约 | `complexui/CxInput.h`、`CxSettings.h`、`CxArchive.h`、`CxLocalization.h`、`audio/CxMusicPlayer.h`、`CxContext.h` | 输入帧、设置、存档、本地化、音乐播放器契约与每帧桥接上下文 |
-| 渲染器内部 | `src/gfx/Renderer2D.h`、`Texture2D.h`、`Texture2DArray.h`、`SdfFont.h`、`FontRegistry.h`、`ShaderProgram.h` | 批量绘制、纹理 / 图集、SDF 字体烘焙、着色器程序与库（`uniscope::d2` 命名空间，宿主工程直接引用源码树） |
+| 公开图形 API | `uniscope/gfx/Renderer2D.h`、`Texture2D.h`、`Texture2DArray.h`、`SdfFont.h`、`FontRegistry.h`、`ShaderProgram.h`、`UvRect.h`、`GpuTimerQuery.h`、`Rig2D.h`、`RigAtlas2D.h` | 批量绘制、纹理 / 图集、SDF 字体烘焙、着色器程序与库、GPU 计时查询、骨骼绑定与图集（`uniscope::d2` 命名空间；宿主只通过公共 include 根消费） |
 
 ---
 
@@ -581,7 +582,7 @@ pv <id>
 ### 命名空间与包含
 
 - 框架位于 **`uniscope::complexui`** 命名空间，公共入口为 `#include "complexui/ComplexUi.h"`（CMake PUBLIC 包含目录为 `src/ui`）。
-- 为兼容游戏既有调用点，保留 `Eraphanis::complexui` 命名空间别名；CMake 目标别名 `Eraphanis::ComplexUI` 同样保留。
+- 引擎不提供任何宿主专属命名空间或目标别名；宿主如需兼容命名空间，应自行在自己的代码中声明。
 - ComplexUI 只 PUBLIC 链接 `uniscope-2d`，引擎不反向依赖 UI 框架，不使用控件树的宿主仍可只链接引擎。
 
 ### 宿主契约（一切宿主拥有的对象都经接口 / 指针到达）
@@ -642,8 +643,9 @@ pv-cli <file.pv> [--dump] [--lint]
 | --- | --- | --- |
 | `Uniscope2D-Physics` | 几何碰撞、固定时钟、动量与 CCD、传感器事件、句柄世代、原点平移 | 否（仅链接 physics 库） |
 | `Uniscope2D-Scripts` | PV↔CDLG 交接、选项与标志位跨运行时传递、缺失对话不卡死、目录加载、UI 栈 | 否（纯 CPU） |
+| `Uniscope2D-Surface` | 仅链接公共 include 根，验证 `uniscope/gfx/*`、`uniscope/pal/StdPathProvider.h` 可直接编译且 GPU 计时查询在无 GL 上下文时安全 | 否（纯 CPU） |
 | `Uniscope2D-Anomaly` | 异常场确定性、通道范围与覆盖、连续性、种子差异、分级混合 | 否 |
-| `Uniscope2D-Smoke` | 隐藏窗口下设备初始化、矩形批绘制与呈现；运行时向上查找 `libs/uniscope-2d/shaders`，构建后自动复制 `shaders/` 到输出目录 | 是（离屏 GL 上下文） |
+| `Uniscope2D-Smoke` | 隐藏窗口下设备初始化、矩形批绘制与呈现；运行时向上查找 `shaders`，构建后自动复制 `shaders/` 到输出目录 | 是（离屏 GL 上下文） |
 | `Uniscope2D-Video` | FFmpeg 合成 5 帧 AVI 并用 `VideoPlayer` 验证打开/首帧/播放/暂停/seek/循环/结束与 PCM 音频输出（仅 FFmpeg 可用时构建） | 否（纯 CPU） |
 
 ```powershell
@@ -667,9 +669,9 @@ cmake --build build --target Uniscope2D-Scripts
 ```cmake
 target_link_libraries(my_game PRIVATE uniscope-2d)
 # 或仅链接脚本运行时别名：
-# target_link_libraries(my_game PRIVATE Eraphanis::CDLG Eraphanis::PV)
+# target_link_libraries(my_game PRIVATE Uniscope::Uniscope2D)
 # 使用 ComplexUI：
-# target_link_libraries(my_game PRIVATE complexui)   # 或 Eraphanis::ComplexUI
+# target_link_libraries(my_game PRIVATE complexui)   # 或 Uniscope::ComplexUI
 ```
 
 ---
@@ -692,6 +694,6 @@ PAL 层的 `PlatformKind` / `GfxApi` 枚举已为 iOS、Web 预留；新增平�
 
 - 本项目以 **MIT License** 发布，详见 [LICENSE](LICENSE)（Copyright © 2026 离耀）。
 - 可选视频模块动态链接 **FFmpeg 8.1（LGPL v3）**：随附的二进制清单、来源、校验和、许可证与源码获取/库替换说明见 [3rdParty/ffmpeg/README.md](3rdParty/ffmpeg/README.md)。宿主发布应用时必须把 `3rdParty/ffmpeg/` 中的许可证文本与说明一并分发，且不得静态链接 FFmpeg。
-- 引擎已与游戏工程解耦：ComplexUI 只依赖引擎与宿主契约接口；游戏侧在自有类型上实现契约（例如 `core::Settings`、`game::SaveRepository`、`game::GameInput : complexui::CxInput`），并可把引擎几何类型别名进游戏命名空间。`Eraphanis::complexui` 作为命名空间别名保留给既有调用点。
-- 引擎源自 Eraphanis 游戏工程的模块化拆分：原 `cdlg`、`pv` 独立库与 `complexui` 框架已合并进 `uniscope-2d` 单一引擎目标，旧的 `Eraphanis::CDLG` / `Eraphanis::PV` / `Eraphanis::ComplexUI` 别名保持兼容。
+- 引擎独立于任何宿主游戏：ComplexUI 只依赖引擎与宿主契约接口；宿主在自有类型上实现契约（例如自己的 `Settings`、`SaveRepository`、`GameInput : uniscope::complexui::CxInput`），并可自行把引擎类型别名进宿主命名空间。引擎不声明宿主命名空间。
+- 原 `cdlg`、`pv` 独立库与 `complexui` 框架已合并进 `uniscope-2d` 单一引擎目标；不再保留任何宿主工程专属别名。
 - 问题与反馈可通过仓库 [GitHub Issues](https://github.com/leo1309357/Uniscope) 或 README 顶部的 Discord 链接联系作者。

@@ -15,15 +15,15 @@ cmake_minimum_required(VERSION 3.15)
 #                screens speak engine types and host contracts (ICxSettings,
 #                ICxSaveRepository), never the host's own types
 #
-# Eraphanis::Uniscope2D, Eraphanis::CDLG and Eraphanis::PV are all aliases of
-# uniscope-2d: the three libraries became one engine, so a consumer that only
-# wanted dialogues still asks for the dialogues and gets the whole thing.
+# Uniscope::Uniscope2D is an alias of uniscope-2d; the former cdlg and pv
+# libraries are part of the same engine target now.
 #
-# The engine builds both inside the Eraphanis tree (the parent provides the
-# third-party targets) and standalone (this file resolves them itself).
+# The engine builds both as a subdirectory of a host project (the parent
+# provides third-party targets if it wants to) and standalone (this file
+# resolves them itself). It has no knowledge of any particular host game.
 
 project(uniscope-2d
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "Uniscope 2D engine: renderer, platform layer, script driving and UI"
     LANGUAGES C CXX)
 
@@ -43,10 +43,10 @@ endif()
 ################################################################################
 # THIRD-PARTY DEPENDENCIES
 ################################################################################
-# Inside the Eraphanis tree the parent project already defines glad, glfw and
-# stb_image; a standalone engine build resolves them here. Local 3rdParty
-# copies win (engine-local first, then the repo-level one), otherwise
-# find_package.
+# When built as a subdirectory of a host project, the parent may already
+# define glad, glfw and stb_image; a standalone engine build resolves them
+# here. Local 3rdParty copies win (engine-local first, then the repo-level
+# one), otherwise find_package.
 
 set(UNISCOPE2D_3RDPARTY "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/3rdParty")
@@ -227,6 +227,7 @@ set(UNISCOPE2D_GFX_SOURCES
     src/gfx/FontPlatformPaths.cpp
     src/gfx/Context2D.cpp
     src/gfx/GlCompat.cpp
+    src/gfx/GpuTimerQuery.cpp
     src/gfx/AndroidAssetReader.cpp
 )
 
@@ -306,9 +307,7 @@ add_library(uniscope-2d STATIC
     ${UNISCOPE2D_VIDEO_SOURCES}
 )
 
-add_library(Eraphanis::Uniscope2D ALIAS uniscope-2d)
-add_library(Eraphanis::CDLG ALIAS uniscope-2d)
-add_library(Eraphanis::PV ALIAS uniscope-2d)
+add_library(Uniscope::Uniscope2D ALIAS uniscope-2d)
 
 add_library(uniscope-2d-physics STATIC
     src/physics/Collision.cpp
@@ -371,14 +370,17 @@ if(UNISCOPE2D_3RDPARTY AND EXISTS "${UNISCOPE2D_3RDPARTY}/stb/include")
     )
 endif()
 
-# game.json's resources.asset_namespace is published through the generated
-# GameConfig.cmake. The font manifest writes its pack-relative font paths as
-# resources/assets/@asset_namespace@/fonts/..., and FontAssets.cpp expands that
-# placeholder with this macro, so the configured spelling has to reach it.
-if(DEFINED UNISCOPE2D_ASSET_NAMESPACE AND NOT UNISCOPE2D_ASSET_NAMESPACE STREQUAL "")
-    target_compile_definitions(uniscope-2d PRIVATE
-        UNISCOPE2D_ASSET_NAMESPACE="${UNISCOPE2D_ASSET_NAMESPACE}")
+# The host project supplies its resource namespace through the
+# UNISCOPE2D_ASSET_NAMESPACE CMake variable. The font manifest writes its
+# pack-relative font paths as resources/assets/@asset_namespace@/fonts/...,
+# and FontAssets.cpp expands that placeholder with this macro, so the
+# configured spelling has to reach it. Standalone builds use a generic
+# namespace; the engine itself carries no host game's name.
+if(NOT DEFINED UNISCOPE2D_ASSET_NAMESPACE OR UNISCOPE2D_ASSET_NAMESPACE STREQUAL "")
+    set(UNISCOPE2D_ASSET_NAMESPACE "uniscope")
 endif()
+target_compile_definitions(uniscope-2d PRIVATE
+    UNISCOPE2D_ASSET_NAMESPACE="${UNISCOPE2D_ASSET_NAMESPACE}")
 
 if(ANDROID)
     # android_native_app_glue.h (android_app lifecycle struct) lives in the
@@ -407,7 +409,7 @@ file(GLOB_RECURSE COMPLEXUI_SOURCES
 )
 
 add_library(complexui STATIC ${COMPLEXUI_SOURCES})
-add_library(Eraphanis::ComplexUI ALIAS complexui)
+add_library(Uniscope::ComplexUI ALIAS complexui)
 
 target_include_directories(complexui
     PUBLIC
@@ -476,6 +478,11 @@ if(UNISCOPE2D_BUILD_TESTS)
     # without a GL context.
     add_executable(Uniscope2D-Scripts tests/ScriptDrivingTest.cpp)
     target_link_libraries(Uniscope2D-Scripts PRIVATE uniscope-2d)
+
+    # The host-facing surface: public gfx/animation/pal headers must compile
+    # and be safe without a GL context, linking only the public include root.
+    add_executable(Uniscope2D-Surface tests/PublicSurfaceTest.cpp)
+    target_link_libraries(Uniscope2D-Surface PRIVATE uniscope-2d)
 
     # Video decode self-check: synthesizes a small AVI through the same FFmpeg
     # libraries and plays it back through VideoPlayer (no GL context needed).
